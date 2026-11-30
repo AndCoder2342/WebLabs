@@ -31,9 +31,13 @@ type AreaPage struct {
 	Error string
 }
 
-func currentArea(ctx context.Context) (AreaVersion, error) {
+type areaReader interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+func currentArea(ctx context.Context, reader areaReader) (AreaVersion, error) {
 	var area AreaVersion
-	err := database.QueryRow(ctx, `
+	err := reader.QueryRow(ctx, `
 		SELECT id, shift_x, shift_y, angle
 		FROM area_versions ORDER BY id DESC LIMIT 1
 	`).Scan(&area.ID, &area.ShiftX, &area.ShiftY, &area.Angle)

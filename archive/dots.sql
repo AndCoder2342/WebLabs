@@ -65,3 +65,19 @@ ALTER TABLE results
 
 UPDATE results SET area_version_id = 1
 WHERE user_id IS NOT NULL AND area_version_id IS NULL;
+
+DO $$
+BEGIN
+    IF to_regclass('check_requests') IS NULL AND to_regclass('check_batches') IS NOT NULL THEN
+        ALTER TABLE check_batches RENAME TO check_requests;
+    END IF;
+END;
+$$;
+
+CREATE TABLE IF NOT EXISTS check_requests (
+    user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    request_key VARCHAR(128) NOT NULL,
+    request_hash BYTEA NOT NULL,
+    response BYTEA NOT NULL,
+    PRIMARY KEY (user_id, request_key)
+);

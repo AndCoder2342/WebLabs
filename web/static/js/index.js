@@ -191,6 +191,8 @@ const r_inputs = document.querySelectorAll('input[name="r"]');
 
 const sort_param = document.getElementById('sort_param');
 const sort_option = document.getElementById('sort_option');
+const history_hit = document.getElementById('history_hit');
+const history_area = document.getElementById('history_area');
 
 const all_points = document.getElementById('show_all_points');
 const sort_points_param = document.getElementById('sort_points_param');
@@ -219,12 +221,27 @@ async function read_server_error(response) {
 
 async function load_server_results() {
     const response = await fetch('/api/results');
-
     if (!response.ok) {
         throw new Error(await read_server_error(response));
     }
+
     results = await response.json();
+    update_area_filter();
     render_results();
+}
+
+function update_area_filter() {
+    const selected_version = history_area.value;
+    const versions = [...new Set(results.map(result => result.area.id))];
+    versions.sort((first, second) => second - first);
+
+    history_area.length = 1;
+    for (const version of versions) {
+        history_area.add(new Option('Версия ' + version, String(version)));
+    }
+    if (versions.includes(Number(selected_version))) {
+        history_area.value = selected_version;
+    }
 }
 
 function save_form_state() {
@@ -432,7 +449,7 @@ function redraw_canvas() {
     }
 
     if (all_points.checked) {
-        draw_all_points(sort_points_param.value, scale);
+        draw_all_points(sort_points_param.value, scale, r);
     }
 
     let values = null;
@@ -649,9 +666,9 @@ function compare_results(param, option) {
     };
 }
 
-function draw_all_points(value, scale) {
+function draw_all_points(value, scale, r) {
     for (const result of results) {
-        if (result.area.id !== current_area.id) {
+        if (result.area.id !== current_area.id || result.r !== r) {
             continue;
         }
         if (value === 'in' && result.hit !== true) {
@@ -724,16 +741,18 @@ function create_special_cell(value, result_index, param) {
 }
 
 function render_results() {
-    results.sort(compare_results(
-        sort_param.value,
-        sort_option.value
-    ));
+    const hit = history_hit.value;
+    const area = history_area.value;
+    const visible_results = results.filter(result =>
+        (hit === '' || String(result.hit) === hit) &&
+        (area === '' || String(result.area.id) === area)
+    );
+    visible_results.sort(compare_results(sort_param.value, sort_option.value));
 
     highlighted_result = null;
     results_body.replaceChildren();
 
-    for (let i = 0; i < results.length; i++) {
-        const result = results[i];
+    for (const result of visible_results) {
         const row = document.createElement('tr');
 
         row.addEventListener('mouseenter', () => {
@@ -755,10 +774,6 @@ function render_results() {
             result_text = 'Промах';
             row.className = 'miss';
         }
-        //
-        // const x_cell = create_special_cell(result.x, i, 'x');
-        // const y_cell = create_special_cell(result.y, i, 'y');
-        // const r_cell = create_special_cell(result.r, i, 'r');
         const x_cell = create_cell(result.x);
         const y_cell = create_cell(result.y);
         const r_cell = create_cell(result.r);
@@ -808,6 +823,7 @@ async function button_send_form(event) {
 }
 
 async function send_point_to_server(values) {
+    await initial_history_load;
     const response = await fetch('/api/check', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
@@ -824,6 +840,7 @@ async function send_point_to_server(values) {
     }
     selected_result = null;
     results.push(result);
+    update_area_filter();
     render_results();
 }
 
@@ -838,6 +855,8 @@ validate_y();
 
 sort_param.addEventListener('change', render_results);
 sort_option.addEventListener('change', render_results);
+history_hit.addEventListener('change', render_results);
+history_area.addEventListener('change', render_results);
 
 all_points.addEventListener('change', redraw_canvas);
 sort_points_param.addEventListener('change', redraw_canvas);
@@ -858,7 +877,7 @@ canvas.addEventListener('mouseleave', () => {
     redraw_canvas();
 });
 
-load_server_results().catch(error => {
+const initial_history_load = load_server_results().catch(error => {
     form_error.textContent = error.message;
 });
 

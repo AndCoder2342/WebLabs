@@ -193,9 +193,18 @@ button:hover {
 
 #sort {
   display: flex;
-  flex-direction: row;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 2%;
+  gap: 4px;
+}
+
+#sort h2 {
+  font-size: 1.0625rem;
+  white-space: nowrap;
+}
+
+#sort select {
+  font-size: 0.75rem;
 }
 
 .coordinate-field {
@@ -266,6 +275,21 @@ button:hover {
   margin: 0;
   place-items: center;
   background-color: #f5f7fa;
+}
+
+.area-page {
+  grid-template-rows: auto 1fr;
+}
+
+.auth-page__header {
+  justify-self: stretch;
+  min-width: 0;
+  padding: 8px;
+}
+
+.auth-page__header .cap {
+  font-size: clamp(0.75rem, 3.8vw, 3rem);
+  white-space: nowrap;
 }
 
 .auth-card {

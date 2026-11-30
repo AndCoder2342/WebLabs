@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	_ "embed"
 	"encoding/base64"
 	"encoding/json"
@@ -58,8 +60,11 @@ var webDev = os.Getenv("WEB_DEV") == "1"
 
 const sessionCookieName = "session_id"
 const templateFiles = "web/templates/*.html"
+const maxBatchPoints = 500
 
 var usernamePattern = regexp.MustCompile(`^[a-zA-Z0-9_]{3,32}$`)
+var requestKeyPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+var errRequestKeyConflict = errors.New("ключ Idempotency-Key уже использован для другого запроса")
 
 func (r *Result) calculateHit() {
 	angle := r.Area.Angle * math.Pi / 180
@@ -374,27 +379,155 @@ func writeAPIError(w http.ResponseWriter, message string, status int) {
 	}
 }
 
+func decodeCheckJSON(body io.Reader, value any) error {
+	decoder := json.NewDecoder(body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(value); err != nil {
+		return fmt.Errorf("некорректный JSON: %w", err)
+	}
+	if err := decoder.Decode(new(json.RawMessage)); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return fmt.Errorf("некорректный JSON: %w", err)
+		}
+		return errors.New("ожидается одно значение JSON")
+	}
+	return nil
+}
+
 func decodePoint(body io.Reader) (Result, error) {
 	var point struct {
 		X *float64 `json:"x"`
 		Y *float64 `json:"y"`
 		R *float64 `json:"r"`
 	}
-	decoder := json.NewDecoder(body)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&point); err != nil {
-		return Result{}, fmt.Errorf("некорректный JSON: %w", err)
-	}
-	if err := decoder.Decode(new(json.RawMessage)); !errors.Is(err, io.EOF) {
-		if err != nil {
-			return Result{}, fmt.Errorf("некорректный JSON: %w", err)
-		}
-		return Result{}, errors.New("ожидается один JSON-объект")
+	if err := decodeCheckJSON(body, &point); err != nil {
+		return Result{}, err
 	}
 	if point.X == nil || point.Y == nil || point.R == nil {
 		return Result{}, errors.New("поля x, y и r обязательны и должны быть числами")
 	}
-	return Result{X: *point.X, Y: *point.Y, R: *point.R}, nil
+	result := Result{X: *point.X, Y: *point.Y, R: *point.R}
+	return result, result.validate()
+}
+
+func decodePoints(body io.Reader, batch bool) ([]Result, error) {
+	if !batch {
+		result, err := decodePoint(body)
+		if err != nil {
+			return nil, err
+		}
+		return []Result{result}, nil
+	}
+
+	var points []json.RawMessage
+	if err := decodeCheckJSON(body, &points); err != nil {
+		return nil, err
+	}
+	if len(points) == 0 || len(points) > maxBatchPoints {
+		return nil, fmt.Errorf("пакет должен содержать от 1 до %d точек", maxBatchPoints)
+	}
+
+	results := make([]Result, len(points))
+	for i, point := range points {
+		result, err := decodePoint(bytes.NewReader(point))
+		if err != nil {
+			return nil, fmt.Errorf("точка №%d: %w", i+1, err)
+		}
+		results[i] = result
+	}
+	return results, nil
+}
+
+func checkAndSaveResults(ctx context.Context, userID int64, results []Result, batch bool, requestKey string, start time.Time) ([]byte, error) {
+	var requestHash [sha256.Size]byte
+	if requestKey != "" {
+		points := make([][3]float64, len(results))
+		for i, point := range results {
+			points[i] = [3]float64{point.X + 0, point.Y + 0, point.R}
+		}
+		var content any = points
+		if !batch {
+			content = points[0]
+		}
+		payload, err := json.Marshal(content)
+		if err != nil {
+			return nil, err
+		}
+		requestHash = sha256.Sum256(payload)
+	}
+
+	tx, err := database.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	if requestKey != "" {
+		inserted, err := tx.Exec(ctx, `
+			INSERT INTO check_requests (user_id, request_key, request_hash, response)
+			VALUES ($1, $2, $3, ''::bytea)
+			ON CONFLICT (user_id, request_key) DO NOTHING
+		`, userID, requestKey, requestHash[:])
+		if err != nil {
+			return nil, err
+		}
+		if inserted.RowsAffected() == 0 {
+			var savedHash, savedResponse []byte
+			err := tx.QueryRow(ctx, `
+				SELECT request_hash, response FROM check_requests
+				WHERE user_id = $1 AND request_key = $2
+			`, userID, requestKey).Scan(&savedHash, &savedResponse)
+			if err != nil {
+				return nil, err
+			}
+			if !bytes.Equal(savedHash, requestHash[:]) {
+				return nil, errRequestKeyConflict
+			}
+			return savedResponse, nil
+		}
+	}
+
+	area, err := currentArea(ctx, tx)
+	if err != nil {
+		return nil, fmt.Errorf("чтение версии области: %w", err)
+	}
+	for i := range results {
+		result := &results[i]
+		result.Area = area
+		result.calculateHit()
+		result.Timestamp = start.UnixMilli()
+		result.ExecutionTimeMS = time.Since(start).Seconds() * 1000
+	}
+
+	for _, result := range results {
+		_, err := tx.Exec(ctx, `
+			INSERT INTO results (user_id, x, y, r, hit, timestamp, execution_time_ms, area_version_id)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		`, userID, result.X, result.Y, result.R, result.Hit, result.Timestamp, result.ExecutionTimeMS, result.Area.ID)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var response any = results
+	if !batch {
+		response = results[0]
+	}
+	resultJSON, err := json.Marshal(response)
+	if err != nil {
+		return nil, err
+	}
+	if requestKey != "" {
+		if _, err := tx.Exec(ctx, `
+			UPDATE check_requests SET response = $3 WHERE user_id = $1 AND request_key = $2
+		`, userID, requestKey, resultJSON); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return resultJSON, nil
 }
 
 func checkHandler(w http.ResponseWriter, r *http.Request) {
@@ -410,11 +543,26 @@ func checkHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "application/json" {
-		writeAPIError(w, "отправьте точку с Content-Type: application/json", http.StatusUnsupportedMediaType)
+		writeAPIError(w, "отправьте запрос с Content-Type: application/json", http.StatusUnsupportedMediaType)
 		return
 	}
 
-	result, err := decodePoint(http.MaxBytesReader(w, r.Body, 4096))
+	batch := r.URL.Path == "/api/check/batch"
+	var bodyLimit int64 = 4096
+	if batch {
+		bodyLimit = 256 * 1024
+	}
+
+	var requestKey string
+	keys := r.Header.Values("Idempotency-Key")
+	if batch || len(keys) != 0 {
+		if len(keys) != 1 || !requestKeyPattern.MatchString(keys[0]) {
+			writeAPIError(w, "передайте один Idempotency-Key длиной от 1 до 128 символов (буквы A–Z, a–z, цифры или ._:-)", http.StatusBadRequest)
+			return
+		}
+		requestKey = keys[0]
+	}
+	results, err := decodePoints(http.MaxBytesReader(w, r.Body, bodyLimit), batch)
 	if err != nil {
 		var maxBytesError *http.MaxBytesError
 		if errors.As(err, &maxBytesError) {
@@ -425,29 +573,11 @@ func checkHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := result.validate(); err != nil {
-		writeAPIError(w, err.Error(), http.StatusBadRequest)
+	resultJSON, err := checkAndSaveResults(r.Context(), user.ID, results, batch, requestKey, start)
+	if errors.Is(err, errRequestKeyConflict) {
+		writeAPIError(w, err.Error(), http.StatusConflict)
 		return
 	}
-
-	result.Area, err = currentArea(r.Context())
-	if err != nil {
-		log.Println("ошибка чтения версии области:", err)
-		writeAPIError(w, "не удалось загрузить область", http.StatusInternalServerError)
-		return
-	}
-	result.calculateHit()
-	result.Timestamp = start.UnixMilli()
-	result.ExecutionTimeMS = time.Since(start).Seconds() * 1000
-	resultJSON, err := json.Marshal(result)
-	if err != nil {
-		writeAPIError(w, "не удалось сформировать результат", http.StatusInternalServerError)
-		return
-	}
-	_, err = database.Exec(r.Context(), `
-		INSERT INTO results (user_id, x, y, r, hit, timestamp, execution_time_ms, area_version_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-	`, user.ID, result.X, result.Y, result.R, result.Hit, result.Timestamp, result.ExecutionTimeMS, result.Area.ID)
 	if err != nil {
 		log.Println("ошибка сохранения результата:", err)
 		writeAPIError(w, "не удалось сохранить результат", http.StatusInternalServerError)
@@ -457,9 +587,7 @@ func checkHandler(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	if _, err := w.Write(resultJSON); err != nil {
 		log.Println("ошибка отправки ответа:", err)
-		return
 	}
-
 }
 
 func resultsHandler(w http.ResponseWriter, r *http.Request) {
@@ -472,14 +600,105 @@ func resultsHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	rows, err := database.Query(r.Context(), `
+	query := r.URL.Query()
+	paginated := query.Has("page") || query.Has("limit")
+	page := int64(1)
+	var limit int64
+	if paginated {
+		var err error
+		limit, err = strconv.ParseInt(query.Get("limit"), 10, 32)
+		if err != nil || limit < 1 {
+			writeAPIError(w, "передайте положительный целый размер страницы в limit", http.StatusBadRequest)
+			return
+		}
+	}
+	if query.Has("page") {
+		var err error
+		page, err = strconv.ParseInt(query.Get("page"), 10, 32)
+		if err != nil || page < 1 {
+			writeAPIError(w, "номер страницы должен быть положительным целым числом", http.StatusBadRequest)
+			return
+		}
+	}
+
+	column := "results.id"
+	switch query.Get("sort") {
+	case "":
+		if paginated {
+			column = "results.timestamp"
+		}
+	case "date":
+		column = "results.timestamp"
+	case "x":
+		column = "results.x"
+	case "y":
+		column = "results.y"
+	case "r":
+		column = "results.r"
+	default:
+		writeAPIError(w, "неизвестное поле сортировки", http.StatusBadRequest)
+		return
+	}
+	direction := "ASC"
+	switch query.Get("order") {
+	case "":
+		if paginated {
+			direction = "DESC"
+		}
+	case "asc":
+	case "desc":
+		direction = "DESC"
+	default:
+		writeAPIError(w, "неизвестное направление сортировки", http.StatusBadRequest)
+		return
+	}
+
+	filters := make(map[string]*int64)
+	for _, name := range []string{"area", "from", "to"} {
+		if !query.Has(name) {
+			continue
+		}
+		value, err := strconv.ParseInt(query.Get(name), 10, 64)
+		if err != nil || value < 0 || (name == "area" && value == 0) {
+			writeAPIError(w, "некорректное значение фильтра "+name, http.StatusBadRequest)
+			return
+		}
+		filters[name] = &value
+	}
+	from, to := filters["from"], filters["to"]
+	if from != nil && to != nil && *from > *to {
+		writeAPIError(w, "начало периода должно быть раньше окончания", http.StatusBadRequest)
+		return
+	}
+	var hit *bool
+	switch query.Get("hit") {
+	case "true", "false":
+		value := query.Get("hit") == "true"
+		hit = &value
+	case "":
+	default:
+		writeAPIError(w, "некорректное значение фильтра hit", http.StatusBadRequest)
+		return
+	}
+
+	statement := `
 		SELECT x, y, r, hit, timestamp, execution_time_ms,
 		       area_versions.id, shift_x, shift_y, angle
 		FROM results
 		JOIN area_versions ON area_versions.id = results.area_version_id
 		WHERE results.user_id = $1
-		ORDER BY results.id
-	`, user.ID)
+		  AND ($2::bigint IS NULL OR results.area_version_id = $2)
+		  AND ($3::boolean IS NULL OR results.hit = $3)
+		  AND ($4::bigint IS NULL OR results.timestamp >= $4)
+		  AND ($5::bigint IS NULL OR results.timestamp <= $5)
+		ORDER BY ` + column + " " + direction + ", results.id " + direction
+	args := []any{user.ID, filters["area"], hit, from, to}
+	if paginated {
+		statement += " LIMIT $6 OFFSET $7"
+		args = append(args, limit+1, (page-1)*limit)
+	}
+
+	rows, err := database.Query(r.Context(), statement, args...)
 	if err != nil {
 		log.Println("ошибка чтения истории:", err)
 		http.Error(w, "не удалось загрузить историю", http.StatusInternalServerError)
@@ -514,12 +733,26 @@ func resultsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resultsJSON, err := json.Marshal(results)
+	var response any = results
+	if paginated {
+		hasNext := int64(len(results)) > limit
+		if hasNext {
+			results = results[:limit]
+		}
+		response = struct {
+			Results []Result `json:"results"`
+			Page    int64    `json:"page"`
+			HasNext bool     `json:"has_next"`
+		}{results, page, hasNext}
+	}
+
+	resultsJSON, err := json.Marshal(response)
 	if err != nil {
 		http.Error(w, "не удалось сформировать историю", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	if _, err := w.Write(resultsJSON); err != nil {
 		log.Println("ошибка отправки ответа:", err)
@@ -561,7 +794,7 @@ func main() {
 		if !ok {
 			return
 		}
-		area, err := currentArea(r.Context())
+		area, err := currentArea(r.Context(), database)
 		if err != nil {
 			log.Println("ошибка чтения версии области:", err)
 			http.Error(w, "не удалось загрузить область", http.StatusInternalServerError)
@@ -583,6 +816,7 @@ func main() {
 		staticFiles.ServeHTTP(w, r)
 	})
 	mux.HandleFunc("/api/check", checkHandler)
+	mux.HandleFunc("/api/check/batch", checkHandler)
 	mux.HandleFunc("/api/results", resultsHandler)
 
 	server := &http.Server{

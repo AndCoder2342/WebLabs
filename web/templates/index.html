@@ -4,8 +4,8 @@
     <meta charset="utf-8">
 
     <title>Лабораторная 3</title>
-    <link rel="stylesheet" href="/static/css/style.css">
-    <script src="/static/js/index.js?v=777-json" defer></script>
+    <link rel="stylesheet" href="/static/css/style.css?v=777-toolbar">
+    <script src="/static/js/index.js?v=777-toolbar" defer></script>
 </head>
 <body>
   <header>
@@ -64,23 +64,30 @@
 
                   <div id="sort">
                       <h2>Результаты проверок</h2>
-                      <select name="param" id="sort_param">
-                          <option value="x">По X</option>
-                          <option value="y">По Y</option>
-                          <option value="r">По R</option>
-                          <option value="date" selected>По Дате</option>
+                      <select name="param" id="sort_param" aria-label="Поле сортировки истории">
+                          <option value="x">X</option>
+                          <option value="y">Y</option>
+                          <option value="r">R</option>
+                          <option value="date" selected>Дата</option>
                       </select>
-                      <select name="option" id="sort_option">
-                          <option value=">">По Возрастанию</option>
-                          <option value="<" selected>По Убыванию</option>
+                      <select name="option" id="sort_option" aria-label="Направление сортировки истории">
+                          <option value=">">Возрастание</option>
+                          <option value="<" selected>Убывание</option>
 
+                      </select>
+                      <select id="history_hit" aria-label="Результат проверки">
+                          <option value="">Все исходы</option>
+                          <option value="true">Попадания</option>
+                          <option value="false">Промахи</option>
+                      </select>
+                      <select id="history_area" aria-label="Версия области">
+                          <option value="">Все версии</option>
                       </select>
                   </div>
 
 
               </form>
               <section class="results">
-
 
                   <div class="table-container">
                       <table id="results-table">
