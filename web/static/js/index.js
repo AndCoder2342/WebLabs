@@ -1,10 +1,17 @@
-function draw() {
-    const canvas = document.getElementById('canvas');
+function canvas_scale(area, radius) {
+    const shift = Math.max(Math.abs(area.shift_x), Math.abs(area.shift_y));
+    const reach = (area.angle === 0 ? 1 : Math.SQRT2) * radius;
+    const half_span = Math.max(1.5 * radius, shift + reach + 0.08 * radius);
+    return Math.min(canvas.width, canvas.height) / 2 / half_span;
+}
+
+function draw(area, r) {
     const ctx = canvas.getContext('2d');
 
     const width = canvas.width;
     const height = canvas.height;
-    const r = Math.min(width, height) / 3;
+    const scale = canvas_scale(area, r);
+    r *= scale;
 
     ctx.save();
     ctx.fillStyle = 'rgb(0 160 255)';
@@ -13,21 +20,23 @@ function draw() {
     ctx.lineJoin = 'round';
     ctx.setLineDash([]);
 
-    ctx.fillRect(width / 2, height / 2 - r, r, r);
-    ctx.strokeRect(width / 2, height / 2 - r, r, r);
+    ctx.translate(width / 2 + area.shift_x * scale, height / 2 - area.shift_y * scale);
+    ctx.rotate(-area.angle * Math.PI / 180);
+    ctx.fillRect(0, -r, r, r);
+    ctx.strokeRect(0, -r, r, r);
 
     ctx.beginPath();
-    ctx.moveTo(width / 2 - r / 2, height / 2);
-    ctx.lineTo(width / 2, height / 2);
-    ctx.lineTo(width / 2, height / 2 - r);
+    ctx.moveTo(-r / 2, 0);
+    ctx.lineTo(0, 0);
+    ctx.lineTo(0, -r);
     ctx.closePath();
     ctx.fill();
     ctx.stroke();
 
     ctx.beginPath();
-    ctx.moveTo(width / 2, height / 2);
-    ctx.lineTo(width / 2 + r / 2, height / 2);
-    ctx.arc(width / 2, height / 2, r / 2, 0, Math.PI / 2);
+    ctx.moveTo(0, 0);
+    ctx.lineTo(r / 2, 0);
+    ctx.arc(0, 0, r / 2, 0, Math.PI / 2);
     ctx.closePath();
     ctx.fill();
     ctx.stroke();
@@ -115,6 +124,14 @@ class YSelect {
         this.select = document.createElement('select');
         this.select.id = 'y_input';
         this.select.name = 'y';
+        Object.assign(this.select.style, {
+            appearance: 'none',
+            boxSizing: 'border-box',
+            height: '40px',
+            minHeight: '40px',
+            maxHeight: '40px',
+            flexShrink: '0'
+        });
 
         const placeholder = document.createElement('option');
         placeholder.value = '';
@@ -132,6 +149,8 @@ class YSelect {
 
         this.error = document.createElement('span');
         this.error.className = 'field-error';
+        this.error.style.minHeight = '1.25em';
+        this.error.style.lineHeight = '1.25';
         this.error.setAttribute('aria-live', 'polite');
 
         container.appendChild(label);
@@ -157,6 +176,9 @@ class YSelect {
     }
 }
 
+const canvas = document.getElementById('canvas');
+const area_label = document.getElementById('area_label');
+const show_current_area = document.getElementById('show_current_area');
 const form = document.getElementById('form');
 const x_input = document.getElementById('x_input');
 const y_input = new YSelect(
@@ -175,16 +197,31 @@ const sort_points_param = document.getElementById('sort_points_param');
 const FORM_STORAGE_KEY = 'web_lab3_form';
 
 let results = [];
+let current_area = {
+    id: Number(canvas.dataset.areaId),
+    shift_x: Number(canvas.dataset.shiftX),
+    shift_y: Number(canvas.dataset.shiftY),
+    angle: Number(canvas.dataset.angle)
+};
+let selected_result = null;
 let highlighted_result = null;
 let canvas_position = null;
 let canvas_hover = false;
+
+async function read_server_error(response) {
+    const content_type = response.headers.get('Content-Type') || '';
+    if (content_type.startsWith('application/json')) {
+        const {error} = await response.json();
+        return error || 'Ошибка сервера: ' + response.status;
+    }
+    return (await response.text()).trim() || 'Ошибка сервера: ' + response.status;
+}
 
 async function load_server_results() {
     const response = await fetch('/api/results');
 
     if (!response.ok) {
-        const message = await response.text();
-        throw new Error(message);
+        throw new Error(await read_server_error(response));
     }
     results = await response.json();
     render_results();
@@ -345,12 +382,19 @@ function get_form_values() {
     };
 }
 
-function is_point_inside(x, y, r) {
-    const in_square = x >= 0 && x <= r && y >= 0 && y <= r;
+function is_point_inside(x, y, r, area = current_area) {
+    const angle = area.angle * Math.PI / 180;
+    const cos = Math.cos(angle);
+    const sin = Math.sin(angle);
+    const dx = x - area.shift_x;
+    const dy = y - area.shift_y;
+    const u = cos * dx + sin * dy;
+    const v = -sin * dx + cos * dy;
+    const epsilon = 1e-10;
 
-    const in_triangle = x >= -r / 2 && x <= 0 && y >= 0 && y <= 2 * x + r;
-
-    const in_circle = x >= 0 && y <= 0 && x * x + y * y <= (r / 2) ** 2;
+    const in_square = u >= -epsilon && u <= r + epsilon && v >= -epsilon && v <= r + epsilon;
+    const in_triangle = u >= -r / 2 - epsilon && u <= epsilon && v >= -epsilon && v <= 2 * u + r + epsilon;
+    const in_circle = u >= -epsilon && v <= epsilon && Math.hypot(u, v) <= r / 2 + epsilon;
 
     return in_square || in_triangle || in_circle;
 }
@@ -368,14 +412,27 @@ function find_nearest_y(value) {
 }
 
 function redraw_canvas() {
-    const canvas = document.getElementById('canvas');
     const ctx = canvas.getContext('2d');
+    const viewed_result = highlighted_result ?? selected_result;
+    const r_element = get_selected_r();
+    const r = viewed_result?.r ?? (r_element === null ? 1 : Number(r_element.value));
+    const area = viewed_result?.area ?? current_area;
+    const scale = canvas_scale(area, r);
 
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-    draw();
+    draw(area, r);
+    show_current_area.hidden = selected_result === null;
+    area_label.textContent = viewed_result === null
+        ? 'Текущая версия области: ' + area.id
+        : 'Область проверки: версия ' + area.id + ', R = ' + r;
+
+    if (viewed_result !== null) {
+        drawDots(viewed_result, scale, 7);
+        return;
+    }
 
     if (all_points.checked) {
-        draw_all_points(sort_points_param.value);
+        draw_all_points(sort_points_param.value, scale);
     }
 
     let values = null;
@@ -393,26 +450,21 @@ function redraw_canvas() {
             values.r
         );
 
-        drawDots(values);
+        drawDots(values, scale);
     }
 
-    if (highlighted_result !== null) {
-        drawDots(highlighted_result, 7);
+    if (r_element !== null) {
+        draw_target(scale);
     }
-
-    draw_target();
 }
 
-function drawDots(result, radius = 5) {
-    const canvas = document.getElementById('canvas');
+function drawDots(result, scale, radius = 5) {
     const ctx = canvas.getContext('2d');
 
     const width = canvas.width;
     const height = canvas.height;
-    const scale = Math.min(width, height) / 3;
-
-    const point_x = width / 2 + result.x / result.r * scale;
-    const point_y = height / 2 - result.y / result.r * scale;
+    const point_x = width / 2 + result.x * scale;
+    const point_y = height / 2 - result.y * scale;
 
     ctx.save();
     ctx.setLineDash([]);
@@ -435,11 +487,14 @@ function drawDots(result, radius = 5) {
 async function canvas_click(event) {
     form_error.textContent = '';
 
-    const canvas = document.getElementById('canvas');
+    if (selected_result !== null || highlighted_result !== null) {
+        form_error.textContent = 'Вернитесь к текущей области, чтобы проверить точку';
+        return;
+    }
+
     const rect = canvas.getBoundingClientRect();
     const width = canvas.width;
     const height = canvas.height;
-    const scale = Math.min(width, height) / 3;
 
     const canvas_x =
         (event.clientX - rect.left) *
@@ -457,9 +512,10 @@ async function canvas_click(event) {
     }
 
     const r = Number(r_element.value);
+    const scale = canvas_scale(current_area, r);
 
-    let x = (canvas_x - width / 2) / scale * r;
-    const raw_y = (height / 2 - canvas_y) / scale * r;
+    let x = (canvas_x - width / 2) / scale;
+    const raw_y = (height / 2 - canvas_y) / scale;
 
     x = Number(x.toFixed(2));
     const y = find_nearest_y(raw_y);
@@ -502,32 +558,23 @@ function canvas_target(event) {
     redraw_canvas();
 }
 
-function draw_target() {
+function draw_target(scale) {
     if (canvas_position === null) {
         return;
     }
 
-    const r_element = get_selected_r();
-
-    if (r_element === null) {
-        return;
-    }
-
-    const canvas = document.getElementById('canvas');
     const ctx = canvas.getContext('2d');
     const width = canvas.width;
     const height = canvas.height;
-    const scale = Math.min(width, height) / 3;
     const canvas_x = canvas_position.x;
     const canvas_y = canvas_position.y;
-    const r = Number(r_element.value);
 
     const x = Number(
-        ((canvas_x - width / 2) / scale * r).toFixed(2)
+        ((canvas_x - width / 2) / scale).toFixed(2)
     );
 
     const y = Number(
-        ((height / 2 - canvas_y) / scale * r).toFixed(2)
+        ((height / 2 - canvas_y) / scale).toFixed(2)
     );
 
     ctx.save();
@@ -602,8 +649,11 @@ function compare_results(param, option) {
     };
 }
 
-function draw_all_points(value) {
+function draw_all_points(value, scale) {
     for (const result of results) {
+        if (result.area.id !== current_area.id) {
+            continue;
+        }
         if (value === 'in' && result.hit !== true) {
             continue;
         }
@@ -612,7 +662,7 @@ function draw_all_points(value) {
             continue;
         }
 
-        drawDots(result);
+        drawDots(result, scale);
     }
 }
 
@@ -713,6 +763,16 @@ function render_results() {
         const y_cell = create_cell(result.y);
         const r_cell = create_cell(result.r);
         const result_cell = create_cell(result_text);
+        const area_cell = document.createElement('td');
+        const area_button = document.createElement('button');
+        area_button.type = 'button';
+        area_button.textContent = '№ ' + result.area.id;
+        area_button.setAttribute('aria-label', 'Показать область проверки, версия ' + result.area.id);
+        area_button.addEventListener('click', () => {
+            selected_result = result;
+            redraw_canvas();
+        });
+        area_cell.appendChild(area_button);
         const date_cell = create_cell(format_date(result.timestamp));
         const execution_cell = create_cell(result.execution_time_ms.toFixed(3));
 
@@ -720,6 +780,7 @@ function render_results() {
         row.appendChild(y_cell);
         row.appendChild(r_cell);
         row.appendChild(result_cell);
+        row.appendChild(area_cell);
         row.appendChild(date_cell);
         row.appendChild(execution_cell);
 
@@ -747,23 +808,21 @@ async function button_send_form(event) {
 }
 
 async function send_point_to_server(values) {
-    const body = new URLSearchParams({
-        x: String(values.x),
-        y: String(values.y),
-        r: String(values.r)
-    });
-
     const response = await fetch('/api/check', {
         method: 'POST',
-        body: body
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(values)
     });
 
     if (!response.ok) {
-        const message = await response.text();
-        throw new Error(message);
+        throw new Error(await read_server_error(response));
     }
 
     const result = await response.json();
+    if (result.area.id > current_area.id) {
+        current_area = result.area;
+    }
+    selected_result = null;
     results.push(result);
     render_results();
 }
@@ -783,9 +842,14 @@ sort_option.addEventListener('change', render_results);
 all_points.addEventListener('change', redraw_canvas);
 sort_points_param.addEventListener('change', redraw_canvas);
 
-render_results();
+show_current_area.addEventListener('click', () => {
+    selected_result = null;
+    highlighted_result = null;
+    form_error.textContent = '';
+    redraw_canvas();
+});
 
-const canvas = document.getElementById('canvas');
+render_results();
 
 canvas.addEventListener('click', canvas_click);
 canvas.addEventListener('mousemove', canvas_target);

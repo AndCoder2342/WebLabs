@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"io"
 	"log"
 	"math"
+	"mime"
 	"net/http"
 	"os"
 	"regexp"
@@ -26,12 +28,13 @@ import (
 )
 
 type Result struct {
-	X               float64 `json:"x"`
-	Y               float64 `json:"y"`
-	R               float64 `json:"r"`
-	Hit             bool    `json:"hit"`
-	Timestamp       int64   `json:"timestamp"`
-	ExecutionTimeMS float64 `json:"execution_time_ms"`
+	X               float64     `json:"x"`
+	Y               float64     `json:"y"`
+	R               float64     `json:"r"`
+	Hit             bool        `json:"hit"`
+	Timestamp       int64       `json:"timestamp"`
+	ExecutionTimeMS float64     `json:"execution_time_ms"`
+	Area            AreaVersion `json:"area"`
 }
 
 type User struct {
@@ -43,6 +46,7 @@ type User struct {
 type PageData struct {
 	User  User
 	Error string
+	Area  AreaVersion
 }
 
 //go:embed archive/dots.sql
@@ -50,15 +54,23 @@ var resultsMigration string
 
 var database *pgxpool.Pool
 var templates *template.Template
+var webDev = os.Getenv("WEB_DEV") == "1"
 
 const sessionCookieName = "session_id"
+const templateFiles = "web/templates/*.html"
 
 var usernamePattern = regexp.MustCompile(`^[a-zA-Z0-9_]{3,32}$`)
 
 func (r *Result) calculateHit() {
-	inSquare := r.X >= 0 && r.X <= r.R && r.Y >= 0 && r.Y <= r.R
-	inTriangle := r.X >= -r.R/2 && r.X <= 0 && r.Y >= 0 && r.Y <= 2*r.X+r.R
-	inCircle := r.X >= 0 && r.Y <= 0 && r.X*r.X+r.Y*r.Y <= (r.R/2)*(r.R/2)
+	angle := r.Area.Angle * math.Pi / 180
+	sin, cos := math.Sincos(angle)
+	dx, dy := r.X-r.Area.ShiftX, r.Y-r.Area.ShiftY
+	x, y := cos*dx+sin*dy, -sin*dx+cos*dy
+
+	const epsilon = 1e-10
+	inSquare := x >= -epsilon && x <= r.R+epsilon && y >= -epsilon && y <= r.R+epsilon
+	inTriangle := x >= -r.R/2-epsilon && x <= epsilon && y >= -epsilon && y <= 2*x+r.R+epsilon
+	inCircle := x >= -epsilon && y <= epsilon && math.Hypot(x, y) <= r.R/2+epsilon
 	r.Hit = inSquare || inTriangle || inCircle
 }
 
@@ -75,8 +87,20 @@ func (r Result) validate() error {
 	return nil
 }
 
-func renderTemplate(w http.ResponseWriter, name string, data PageData) {
-	if err := templates.ExecuteTemplate(w, name, data); err != nil {
+func renderTemplate(w http.ResponseWriter, name string, data any) {
+	pageTemplates := templates
+	if webDev {
+		w.Header().Set("Cache-Control", "no-store")
+		var err error
+		pageTemplates, err = template.ParseGlob(templateFiles)
+		if err != nil {
+			log.Println("ошибка чтения шаблонов:", err)
+			http.Error(w, "не удалось прочитать шаблоны", http.StatusInternalServerError)
+			return
+		}
+	}
+
+	if err := pageTemplates.ExecuteTemplate(w, name, data); err != nil {
 		log.Println("ошибка формирования страницы:", err)
 		http.Error(w, "не удалось сформировать страницу", http.StatusInternalServerError)
 	}
@@ -137,14 +161,19 @@ func requireUser(w http.ResponseWriter, r *http.Request) (User, bool) {
 		return user, true
 	}
 
+	apiRequest := strings.HasPrefix(r.URL.Path, "/api/")
 	if !errors.Is(err, http.ErrNoCookie) && !errors.Is(err, pgx.ErrNoRows) {
 		log.Println("ошибка проверки сессии:", err)
-		http.Error(w, "не удалось проверить сессию", http.StatusInternalServerError)
+		if apiRequest {
+			writeAPIError(w, "не удалось проверить сессию", http.StatusInternalServerError)
+		} else {
+			http.Error(w, "не удалось проверить сессию", http.StatusInternalServerError)
+		}
 		return User{}, false
 	}
 
-	if strings.HasPrefix(r.URL.Path, "/api/") {
-		http.Error(w, "требуется авторизация", http.StatusUnauthorized)
+	if apiRequest {
+		writeAPIError(w, "требуется авторизация", http.StatusUnauthorized)
 	} else {
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
 	}
@@ -336,6 +365,38 @@ func readNumber(r *http.Request, name string) (float64, error) {
 	}
 	return num, nil
 }
+
+func writeAPIError(w http.ResponseWriter, message string, status int) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(map[string]string{"error": message}); err != nil {
+		log.Println("ошибка отправки ответа:", err)
+	}
+}
+
+func decodePoint(body io.Reader) (Result, error) {
+	var point struct {
+		X *float64 `json:"x"`
+		Y *float64 `json:"y"`
+		R *float64 `json:"r"`
+	}
+	decoder := json.NewDecoder(body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&point); err != nil {
+		return Result{}, fmt.Errorf("некорректный JSON: %w", err)
+	}
+	if err := decoder.Decode(new(json.RawMessage)); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return Result{}, fmt.Errorf("некорректный JSON: %w", err)
+		}
+		return Result{}, errors.New("ожидается один JSON-объект")
+	}
+	if point.X == nil || point.Y == nil || point.R == nil {
+		return Result{}, errors.New("поля x, y и r обязательны и должны быть числами")
+	}
+	return Result{X: *point.X, Y: *point.Y, R: *point.R}, nil
+}
+
 func checkHandler(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	user, ok := requireUser(w, r)
@@ -344,51 +405,52 @@ func checkHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		writeAPIError(w, "метод запроса должен быть POST", http.StatusMethodNotAllowed)
 		return
 	}
-	err := r.ParseForm()
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		writeAPIError(w, "отправьте точку с Content-Type: application/json", http.StatusUnsupportedMediaType)
 		return
 	}
-	x, err := readNumber(r, "x")
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	y, err := readNumber(r, "y")
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	rad, err := readNumber(r, "r")
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	result := Result{X: x, Y: y, R: rad}
 
-	if err := result.validate(); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	result, err := decodePoint(http.MaxBytesReader(w, r.Body, 4096))
+	if err != nil {
+		var maxBytesError *http.MaxBytesError
+		if errors.As(err, &maxBytesError) {
+			writeAPIError(w, "слишком большое тело запроса", http.StatusRequestEntityTooLarge)
+		} else {
+			writeAPIError(w, err.Error(), http.StatusBadRequest)
+		}
 		return
 	}
 
+	if err := result.validate(); err != nil {
+		writeAPIError(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	result.Area, err = currentArea(r.Context())
+	if err != nil {
+		log.Println("ошибка чтения версии области:", err)
+		writeAPIError(w, "не удалось загрузить область", http.StatusInternalServerError)
+		return
+	}
 	result.calculateHit()
 	result.Timestamp = start.UnixMilli()
 	result.ExecutionTimeMS = time.Since(start).Seconds() * 1000
 	resultJSON, err := json.Marshal(result)
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
+		writeAPIError(w, "не удалось сформировать результат", http.StatusInternalServerError)
 		return
 	}
 	_, err = database.Exec(r.Context(), `
-		INSERT INTO results (user_id, x, y, r, hit, timestamp, execution_time_ms)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
-	`, user.ID, result.X, result.Y, result.R, result.Hit, result.Timestamp, result.ExecutionTimeMS)
+		INSERT INTO results (user_id, x, y, r, hit, timestamp, execution_time_ms, area_version_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+	`, user.ID, result.X, result.Y, result.R, result.Hit, result.Timestamp, result.ExecutionTimeMS, result.Area.ID)
 	if err != nil {
 		log.Println("ошибка сохранения результата:", err)
-		http.Error(w, "не удалось сохранить результат", http.StatusInternalServerError)
+		writeAPIError(w, "не удалось сохранить результат", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -411,10 +473,12 @@ func resultsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rows, err := database.Query(r.Context(), `
-		SELECT x, y, r, hit, timestamp, execution_time_ms
+		SELECT x, y, r, hit, timestamp, execution_time_ms,
+		       area_versions.id, shift_x, shift_y, angle
 		FROM results
-		WHERE user_id = $1
-		ORDER BY id
+		JOIN area_versions ON area_versions.id = results.area_version_id
+		WHERE results.user_id = $1
+		ORDER BY results.id
 	`, user.ID)
 	if err != nil {
 		log.Println("ошибка чтения истории:", err)
@@ -433,6 +497,10 @@ func resultsHandler(w http.ResponseWriter, r *http.Request) {
 			&result.Hit,
 			&result.Timestamp,
 			&result.ExecutionTimeMS,
+			&result.Area.ID,
+			&result.Area.ShiftX,
+			&result.Area.ShiftY,
+			&result.Area.Angle,
 		); err != nil {
 			log.Println("ошибка чтения результата:", err)
 			http.Error(w, "не удалось загрузить историю", http.StatusInternalServerError)
@@ -482,7 +550,7 @@ func main() {
 		log.Fatal(err)
 	}
 
-	templates, err = template.ParseGlob("web/templates/*.html")
+	templates, err = template.ParseGlob(templateFiles)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -493,18 +561,33 @@ func main() {
 		if !ok {
 			return
 		}
-		renderTemplate(w, "index.html", PageData{User: user})
+		area, err := currentArea(r.Context())
+		if err != nil {
+			log.Println("ошибка чтения версии области:", err)
+			http.Error(w, "не удалось загрузить область", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		renderTemplate(w, "index.html", PageData{User: user, Area: area})
 	})
+	mux.HandleFunc("GET /admin/area", areaHandler)
+	mux.HandleFunc("POST /admin/area", areaHandler)
 	mux.HandleFunc("/login", loginHandler)
 	mux.HandleFunc("/register", registerHandler)
 	mux.HandleFunc("/logout", logoutHandler)
-	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.Dir("web/static"))))
+	staticFiles := http.StripPrefix("/static/", http.FileServer(http.Dir("web/static")))
+	mux.HandleFunc("GET /static/", func(w http.ResponseWriter, r *http.Request) {
+		if webDev {
+			w.Header().Set("Cache-Control", "no-store")
+		}
+		staticFiles.ServeHTTP(w, r)
+	})
 	mux.HandleFunc("/api/check", checkHandler)
 	mux.HandleFunc("/api/results", resultsHandler)
 
 	server := &http.Server{
 		Addr:              ":8080",
-		Handler:           mux,
+		Handler:           http.NewCrossOriginProtection().Handler(mux),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 

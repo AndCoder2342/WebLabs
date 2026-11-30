@@ -16,7 +16,10 @@ services:
   app:
     build:
       context: .
+    volumes:
+      - ./web:/app/web:ro
     environment:
+      WEB_DEV: "1"
       DATABASE_URL: postgres://weblab:weblab@db:5432/weblab?sslmode=disable
       ADMIN_USERNAME: admin
       ADMIN_PASSWORD: admin777

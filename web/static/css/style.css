@@ -86,7 +86,7 @@
 }
 
 body {
-  color: dimgrey;
+  color: #000000;
   font-family: Arial, sans-serif;
 }
 
@@ -131,16 +131,14 @@ button {
   outline: 2px solid #00a0ff;
 }
 
-button:hover,
-#y_input:hover {
+button:hover {
   color: #222222;
   background-color: #e2e2e2;
   border-color: #444444;
 }
 
 #form input:focus,
-#form button:focus-visible,
-#y_input:focus-visible {
+#form button:focus-visible {
   outline: 2px solid #00a0ff;
 }
 
@@ -207,6 +205,18 @@ button:hover,
   padding: 10px;
 }
 
+#y_input {
+  padding-right: 34px;
+  border: 1px solid dimgrey;
+  border-radius: 4px;
+  color: #000000;
+  font: inherit;
+}
+
+#y_input:focus-visible {
+  outline: 2px solid #00a0ff;
+}
+
 #r_inputs {
   display: flex;
   flex-wrap: wrap;
@@ -238,9 +248,7 @@ button:hover,
 
 .admin-badge {
   padding: 6px 10px;
-  color: white;
-  background-color: #6d28d9;
-  border-radius: 12px;
+  color: rebeccapurple;
 }
 
 .auth-page {
@@ -252,7 +260,7 @@ button:hover,
 }
 
 .auth-card {
-  width: min(360px, 100% - 40px);
+  width: min(360px, 100% - 20px);
   box-sizing: border-box;
   padding: 28px;
   background-color: white;
