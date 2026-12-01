@@ -199,6 +199,22 @@ button:hover {
   font-size: 0.75rem;
 }
 
+.history-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.history-tools label {
+  white-space: nowrap;
+}
+
+#history_error {
+  color: orangered;
+}
+
 .coordinate-field {
   display: flex;
   flex-direction: column;

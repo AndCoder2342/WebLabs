@@ -113,7 +113,7 @@ function draw(area, r) {
 }
 
 const Y_VALUES = [-2, -1.5, -1, -0.5, 0, 0.5, 1, 1.5, 2];
-const R_VALUES = [1, 1.5, 2, 2.5, 3];
+// const R_VALUES = [1, 1.5, 2, 2.5, 3];
 
 class YSelect {
     constructor(container, values) {
@@ -186,19 +186,30 @@ const y_input = new YSelect(
     Y_VALUES
 );
 const form_error = document.getElementById('form_error');
+const check_result = document.getElementById('check_result');
 const results_body = document.getElementById('results_body');
+const table_container = results_body.closest('.table-container');
 const r_inputs = document.querySelectorAll('input[name="r"]');
 
 const sort_param = document.getElementById('sort_param');
 const sort_option = document.getElementById('sort_option');
 const history_hit = document.getElementById('history_hit');
 const history_area = document.getElementById('history_area');
+const history_from = document.getElementById('history_from');
+const history_to = document.getElementById('history_to');
+const history_error = document.getElementById('history_error');
 
 const all_points = document.getElementById('show_all_points');
 const sort_points_param = document.getElementById('sort_points_param');
 const FORM_STORAGE_KEY = 'web_lab3_form';
+const HISTORY_PAGE_SIZE = 50;
 
-let results = [];
+let next_history_page = 1;
+let history_request = null;
+let canvas_request = null;
+let canvas_results = [];
+let history_socket = null;
+let reconnect_timer;
 let current_area = {
     id: Number(canvas.dataset.areaId),
     shift_x: Number(canvas.dataset.shiftX),
@@ -206,6 +217,7 @@ let current_area = {
     angle: Number(canvas.dataset.angle)
 };
 let selected_result = null;
+let last_checked_result = null;
 let highlighted_result = null;
 let canvas_position = null;
 let canvas_hover = false;
@@ -219,22 +231,71 @@ async function read_server_error(response) {
     return (await response.text()).trim() || 'Ошибка сервера: ' + response.status;
 }
 
-async function load_server_results() {
-    const response = await fetch('/api/results');
-    if (!response.ok) {
-        throw new Error(await read_server_error(response));
-    }
-
-    results = await response.json();
-    update_area_filter();
-    render_results();
+function show_history_error(message) {
+    history_error.textContent = message;
+    history_error.hidden = message === '';
 }
 
-function update_area_filter() {
-    const selected_version = history_area.value;
-    const versions = [...new Set(results.map(result => result.area.id))];
-    versions.sort((first, second) => second - first);
+async function load_server_results(reset = false) {
+    if (reset) {
+        history_request?.abort();
+        next_history_page = 1;
+    } else if (history_request !== null || next_history_page === null) {
+        return;
+    }
 
+    const request = new AbortController();
+    history_request = request;
+    const page = next_history_page;
+    const query = new URLSearchParams({
+        page: String(page),
+        limit: String(HISTORY_PAGE_SIZE),
+        sort: sort_param.value,
+        order: sort_option.value === '>' ? 'asc' : 'desc'
+    });
+    if (history_area.value) query.set('area', history_area.value);
+    if (history_hit.value) query.set('hit', history_hit.value);
+    if (history_from.value) query.set('from', String(new Date(history_from.value).getTime()));
+    if (history_to.value) query.set('to', String(new Date(history_to.value).getTime() + 59999));
+
+    try {
+        const response = await fetch('/api/results?' + query, {
+            signal: request.signal
+        });
+        if (!response.ok) {
+            throw new Error(await read_server_error(response));
+        }
+
+        const data = await response.json();
+        if (request.signal.aborted) return;
+
+        if (page === 1) {
+            update_area_filter(data.versions ?? []);
+            if (data.current_area.id >= current_area.id) {
+                current_area = data.current_area;
+            }
+        }
+        next_history_page = data.has_next ? page + 1 : null;
+        show_history_error('');
+        render_results(data.results, page === 1);
+        if (page === 1) await load_canvas_results();
+        requestAnimationFrame(load_more_history);
+    } catch (error) {
+        if (!request.signal.aborted) {
+            show_history_error(error.message);
+        }
+    } finally {
+        if (history_request === request) history_request = null;
+    }
+}
+
+function load_more_history() {
+    const remaining = table_container.scrollHeight - table_container.scrollTop - table_container.clientHeight;
+    if (remaining <= 64) load_server_results();
+}
+
+function update_area_filter(versions) {
+    const selected_version = history_area.value;
     history_area.length = 1;
     for (const version of versions) {
         history_area.add(new Option('Версия ' + version, String(version)));
@@ -242,6 +303,57 @@ function update_area_filter() {
     if (versions.includes(Number(selected_version))) {
         history_area.value = selected_version;
     }
+}
+
+async function load_canvas_results() {
+    canvas_request?.abort();
+    if (!all_points.checked) {
+        canvas_results = [];
+        redraw_canvas();
+        return;
+    }
+
+    const request = new AbortController();
+    canvas_request = request;
+    const query = new URLSearchParams({
+        area: String(current_area.id),
+        radius: get_selected_r()?.value ?? '1'
+    });
+    try {
+        const response = await fetch('/api/results?' + query, {
+            signal: request.signal
+        });
+        if (!response.ok) {
+            throw new Error(await read_server_error(response));
+        }
+        const points = await response.json();
+        if (request.signal.aborted) return;
+        canvas_results = points;
+        redraw_canvas();
+    } catch (error) {
+        if (!request.signal.aborted) {
+            show_history_error(error.message);
+        }
+    }
+}
+
+function connect_history() {
+    if (history_socket !== null) return;
+
+    const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const socket = new WebSocket(protocol + '//' + location.host + '/api/history/ws');
+    history_socket = socket;
+    socket.addEventListener('open', () => load_server_results(true));
+    socket.addEventListener('message', event => {
+        if (event.data === 'history_changed') load_server_results(true);
+    });
+    socket.addEventListener('close', event => {
+        if (history_socket !== socket) return;
+        history_socket = null;
+        if (event.code !== 1008) {
+            reconnect_timer = setTimeout(connect_history, 2000);
+        }
+    });
 }
 
 function save_form_state() {
@@ -307,6 +419,7 @@ function select_r(event) {
 
     save_form_state();
     redraw_canvas();
+    load_canvas_results();
 }
 
 for (const checkbox of r_inputs) {
@@ -380,11 +493,8 @@ function get_form_values() {
     const y = parse_y(y_input.value);
 
     if (y === null) {
-        y_input.setCustomValidity('Выберите координату Y');
         throw new Error('Выберите координату Y');
     }
-
-    y_input.setCustomValidity('');
 
     const r_element = get_selected_r();
 
@@ -452,6 +562,11 @@ function redraw_canvas() {
         draw_all_points(sort_points_param.value, scale, r);
     }
 
+    const saved_point_visible = last_checked_result?.area.id === area.id && last_checked_result.r === r;
+    if (saved_point_visible) {
+        drawDots(last_checked_result, scale);
+    }
+
     let values = null;
 
     try {
@@ -460,7 +575,8 @@ function redraw_canvas() {
         values = null;
     }
 
-    if (values !== null) {
+    if (values !== null && (!saved_point_visible ||
+        values.x !== last_checked_result.x || values.y !== last_checked_result.y)) {
         values.hit = is_point_inside(
             values.x,
             values.y,
@@ -509,17 +625,9 @@ async function canvas_click(event) {
         return;
     }
 
-    const rect = canvas.getBoundingClientRect();
     const width = canvas.width;
     const height = canvas.height;
-
-    const canvas_x =
-        (event.clientX - rect.left) *
-        canvas.width / rect.width;
-
-    const canvas_y =
-        (event.clientY - rect.top) *
-        canvas.height / rect.height;
+    const position = canvas_coordinates(event);
 
     const r_element = get_selected_r();
 
@@ -531,8 +639,8 @@ async function canvas_click(event) {
     const r = Number(r_element.value);
     const scale = canvas_scale(current_area, r);
 
-    let x = (canvas_x - width / 2) / scale;
-    const raw_y = (height / 2 - canvas_y) / scale;
+    let x = (position.x - width / 2) / scale;
+    const raw_y = (height / 2 - position.y) / scale;
 
     x = Number(x.toFixed(2));
     const y = find_nearest_y(raw_y);
@@ -560,17 +668,19 @@ async function canvas_click(event) {
     }
 }
 
-function canvas_target(event) {
-    const canvas = document.getElementById('canvas');
+function canvas_coordinates(event) {
     const rect = canvas.getBoundingClientRect();
 
-    canvas_position = {
-        x: (event.clientX - rect.left) *
-            canvas.width / rect.width,
-        y: (event.clientY - rect.top) *
-            canvas.height / rect.height
+    return {
+        x: (event.clientX - rect.left - canvas.clientLeft) *
+            canvas.width / (rect.width - 2 * canvas.clientLeft),
+        y: (event.clientY - rect.top - canvas.clientTop) *
+            canvas.height / (rect.height - 2 * canvas.clientTop)
     };
+}
 
+function canvas_target(event) {
+    canvas_position = canvas_coordinates(event);
     canvas_hover = true;
     redraw_canvas();
 }
@@ -628,46 +738,8 @@ function create_cell(value) {
     return cell;
 }
 
-function compare_results(param, option) {
-    return function (first_result, second_result) {
-        let difference;
-
-        switch (param) {
-            case 'x':
-                difference =
-                    first_result.x - second_result.x;
-                break;
-
-            case 'y':
-                difference =
-                    first_result.y - second_result.y;
-                break;
-
-            case 'r':
-                difference =
-                    first_result.r - second_result.r;
-                break;
-
-            case 'date':
-                difference =
-                    first_result.timestamp -
-                    second_result.timestamp;
-                break;
-
-            default:
-                return 0;
-        }
-
-        if (option === '>') {
-            return difference;
-        }
-
-        return -difference;
-    };
-}
-
 function draw_all_points(value, scale, r) {
-    for (const result of results) {
+    for (const result of canvas_results) {
         if (result.area.id !== current_area.id || result.r !== r) {
             continue;
         }
@@ -683,76 +755,15 @@ function draw_all_points(value, scale, r) {
     }
 }
 
-function change_result_value(event) {
-    const input = event.target;
-    const result_index = Number(input.dataset.index);
-    const param = input.dataset.param;
-    const result = results[result_index];
-    let new_value;
-
-    if (param === 'x') {
-        new_value = parse_x(input.value);
-    } else if (param === 'y') {
-        new_value = parse_y(input.value);
-    } else {
-        const r = parse_number(input.value);
-        new_value = R_VALUES.includes(r) ? r : null;
+function render_results(page_results, reset) {
+    if (reset) {
+        highlighted_result = null;
+        results_body.replaceChildren();
+        table_container.scrollTop = 0;
     }
+    const rows = document.createDocumentFragment();
 
-    if (new_value === null) {
-        if (param === 'x') {
-            alert('X должен быть числом от −3 до 3');
-        } else if (param === 'y') {
-            alert('Выберите допустимое значение Y');
-        } else {
-            alert(param.toUpperCase() + ': выберите значение из набора в форме');
-        }
-        input.value = String(result[param]);
-        return;
-    }
-
-    result[param] = new_value;
-    result.hit = is_point_inside(
-        result.x,
-        result.y,
-        result.r
-    );
-
-    save_results();
-    render_results();
-}
-
-function create_special_cell(value, result_index, param) {
-    const table_cell = document.createElement('td');
-    const input = document.createElement('input');
-
-    input.type = 'text';
-    input.inputMode = 'decimal';
-    input.className = 'result_input';
-    input.value = String(value);
-    input.dataset.index = String(result_index);
-    input.dataset.param = param;
-    input.setAttribute('aria-label', 'Изменить ' + param.toUpperCase());
-    input.addEventListener('change', change_result_value);
-
-    table_cell.appendChild(input);
-
-    return table_cell;
-}
-
-function render_results() {
-    const hit = history_hit.value;
-    const area = history_area.value;
-    const visible_results = results.filter(result =>
-        (hit === '' || String(result.hit) === hit) &&
-        (area === '' || String(result.area.id) === area)
-    );
-    visible_results.sort(compare_results(sort_param.value, sort_option.value));
-
-    highlighted_result = null;
-    results_body.replaceChildren();
-
-    for (const result of visible_results) {
+    for (const result of page_results) {
         const row = document.createElement('tr');
 
         row.addEventListener('mouseenter', () => {
@@ -799,9 +810,10 @@ function render_results() {
         row.appendChild(date_cell);
         row.appendChild(execution_cell);
 
-        results_body.appendChild(row);
+        rows.appendChild(row);
     }
 
+    results_body.appendChild(rows);
     redraw_canvas();
 }
 
@@ -813,6 +825,9 @@ async function button_send_form(event) {
     submit_button.disabled = true;
 
     try {
+        if (parse_y(y_input.value) === null) {
+            y_input.setCustomValidity('Выберите координату Y');
+        }
         const values = get_form_values();
         await send_point_to_server(values);
     } catch (error) {
@@ -823,7 +838,6 @@ async function button_send_form(event) {
 }
 
 async function send_point_to_server(values) {
-    await initial_history_load;
     const response = await fetch('/api/check', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
@@ -835,13 +849,16 @@ async function send_point_to_server(values) {
     }
 
     const result = await response.json();
+    last_checked_result = result;
+    const outcome = result.hit ? 'Попадание' : 'Промах';
+    check_result.textContent = `Последняя проверка: X = ${result.x}, Y = ${result.y}, R = ${result.r} — ${outcome}`;
+    check_result.hidden = false;
     if (result.area.id > current_area.id) {
         current_area = result.area;
     }
     selected_result = null;
-    results.push(result);
-    update_area_filter();
-    render_results();
+    redraw_canvas();
+    await load_server_results(true);
 }
 
 form.addEventListener('submit', button_send_form);
@@ -853,12 +870,12 @@ load_form_state();
 validate_x();
 validate_y();
 
-sort_param.addEventListener('change', render_results);
-sort_option.addEventListener('change', render_results);
-history_hit.addEventListener('change', render_results);
-history_area.addEventListener('change', render_results);
+for (const control of [sort_param, sort_option, history_hit, history_area, history_from, history_to]) {
+    control.addEventListener('change', () => load_server_results(true));
+}
+table_container.addEventListener('scroll', load_more_history);
 
-all_points.addEventListener('change', redraw_canvas);
+all_points.addEventListener('change', load_canvas_results);
 sort_points_param.addEventListener('change', redraw_canvas);
 
 show_current_area.addEventListener('click', () => {
@@ -868,7 +885,7 @@ show_current_area.addEventListener('click', () => {
     redraw_canvas();
 });
 
-render_results();
+redraw_canvas();
 
 canvas.addEventListener('click', canvas_click);
 canvas.addEventListener('mousemove', canvas_target);
@@ -877,8 +894,17 @@ canvas.addEventListener('mouseleave', () => {
     redraw_canvas();
 });
 
-const initial_history_load = load_server_results().catch(error => {
-    form_error.textContent = error.message;
+load_server_results(true);
+connect_history();
+
+window.addEventListener('pageshow', event => {
+    if (event.persisted) connect_history();
+});
+window.addEventListener('pagehide', () => {
+    clearTimeout(reconnect_timer);
+    const socket = history_socket;
+    history_socket = null;
+    socket?.close();
 });
 
 // docker compose up --build -d

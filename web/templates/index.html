@@ -4,8 +4,8 @@
     <meta charset="utf-8">
 
     <title>Лабораторная 3</title>
-    <link rel="stylesheet" href="/static/css/style.css?v=777-toolbar">
-    <script src="/static/js/index.js?v=777-toolbar" defer></script>
+    <link rel="stylesheet" href="/static/css/style.css?v=777-history-dates">
+    <script src="/static/js/index.js?v=777-check-result" defer></script>
 </head>
 <body>
   <header>
@@ -47,10 +47,11 @@
                       </div>
                   </fieldset>
                   <p id="form_error" role="alert"></p>
+                  <p id="check_result" role="status" hidden></p>
                   <div id="button-row">
                       <button type="submit">Проверить точку</button>
                       <label><input id="show_all_points" type="checkbox" value="1">показать точки</label>
-                      <select name="points_param" id="sort_points_param">
+                      <label for="sort_points_param"></label><select name="points_param" id="sort_points_param">
                           <option value="in">Попадания</option>
                           <option value="out">Промахи</option>
                           <option value="all" selected>Все</option>
@@ -88,8 +89,14 @@
 
               </form>
               <section class="results">
+                  <div class="history-tools">
+                      <a href="/api/results.csv">Скачать CSV</a>
+                      <label>С <input id="history_from" type="datetime-local"></label>
+                      <label>По <input id="history_to" type="datetime-local"></label>
+                  </div>
+                  <p id="history_error" role="alert" hidden></p>
 
-                  <div class="table-container">
+                  <div class="table-container" tabindex="0" aria-label="История проверок">
                       <table id="results-table">
                           <thead>
                           <tr>

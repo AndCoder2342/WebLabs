@@ -44,7 +44,7 @@ func currentArea(ctx context.Context, reader areaReader) (AreaVersion, error) {
 	return area, err
 }
 
-func renderAreaPage(w http.ResponseWriter, r *http.Request, status int, message string) {
+func (app *application) renderAreaPage(w http.ResponseWriter, r *http.Request, status int, message string) {
 	var page AreaPage
 	page.Error = message
 	switch r.URL.Query().Get("saved") {
@@ -54,7 +54,7 @@ func renderAreaPage(w http.ResponseWriter, r *http.Request, status int, message 
 		page.Saved = "Новая версия области опубликована"
 	}
 	draft := &page.Draft
-	err := database.QueryRow(r.Context(), `
+	err := app.database.QueryRow(r.Context(), `
 		SELECT shift_x, shift_y, angle, version FROM area_drafts WHERE id = 1
 	`).Scan(&draft.ShiftX, &draft.ShiftY, &draft.Angle, &draft.Version)
 	if err != nil {
@@ -65,11 +65,11 @@ func renderAreaPage(w http.ResponseWriter, r *http.Request, status int, message 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
-	renderTemplate(w, "area.html", page)
+	app.renderTemplate(w, "area.html", page)
 }
 
-func areaHandler(w http.ResponseWriter, r *http.Request) {
-	user, ok := requireUser(w, r)
+func (app *application) areaHandler(w http.ResponseWriter, r *http.Request) {
+	user, ok := app.requireUser(w, r)
 	if !ok {
 		return
 	}
@@ -78,18 +78,18 @@ func areaHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method != http.MethodPost {
-		renderAreaPage(w, r, http.StatusOK, "")
+		app.renderAreaPage(w, r, http.StatusOK, "")
 		return
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	if err := r.ParseForm(); err != nil {
-		renderAreaPage(w, r, http.StatusBadRequest, "Не удалось прочитать форму")
+		app.renderAreaPage(w, r, http.StatusBadRequest, "Не удалось прочитать форму")
 		return
 	}
 	version, err := strconv.ParseInt(r.PostForm.Get("version"), 10, 64)
 	if err != nil || version < 1 {
-		renderAreaPage(w, r, http.StatusBadRequest, "Неверная версия черновика")
+		app.renderAreaPage(w, r, http.StatusBadRequest, "Неверная версия черновика")
 		return
 	}
 	shiftX, xErr := readNumber(r, "shift_x")
@@ -98,35 +98,30 @@ func areaHandler(w http.ResponseWriter, r *http.Request) {
 	if xErr != nil || yErr != nil || angleErr != nil ||
 		math.IsNaN(shiftX) || math.IsNaN(shiftY) || math.IsNaN(angle) ||
 		math.IsInf(shiftX, 0) || math.IsInf(shiftY, 0) || math.IsInf(angle, 0) {
-		renderAreaPage(w, r, http.StatusBadRequest, "Введите конечные числа для сдвига и угла")
+		app.renderAreaPage(w, r, http.StatusBadRequest, "Введите конечные числа для сдвига и угла")
 		return
 	}
-	angle = math.Mod(angle, 360)
-
-	const update = `
-		UPDATE area_drafts
-		SET shift_x = $1, shift_y = $2, angle = $3, version = version + 1
-		WHERE id = 1 AND version = $4
-	`
-	var query, redirect string
-	switch r.PostForm.Get("action") {
+	draft := AreaDraft{
+		ShiftX:  shiftX,
+		ShiftY:  shiftY,
+		Angle:   math.Mod(angle, 360),
+		Version: version,
+	}
+	action := r.PostForm.Get("action")
+	var redirect string
+	switch action {
 	case "save":
-		query = update + " RETURNING version"
 		redirect = "/admin/area?saved=draft"
 	case "publish":
-		query = `WITH draft AS (` + update + ` RETURNING shift_x, shift_y, angle)
-			INSERT INTO area_versions (shift_x, shift_y, angle)
-			SELECT shift_x, shift_y, angle FROM draft RETURNING id`
 		redirect = "/admin/area?saved=published"
 	default:
-		renderAreaPage(w, r, http.StatusBadRequest, "Неизвестное действие")
+		app.renderAreaPage(w, r, http.StatusBadRequest, "Неизвестное действие")
 		return
 	}
 
-	var id int64
-	err = database.QueryRow(r.Context(), query, shiftX, shiftY, angle, version).Scan(&id)
+	err = app.saveArea(r.Context(), draft, action == "publish")
 	if errors.Is(err, pgx.ErrNoRows) {
-		renderAreaPage(w, r, http.StatusConflict, "Черновик изменился в другой вкладке. Ниже загружена актуальная редакция.")
+		app.renderAreaPage(w, r, http.StatusConflict, "Черновик изменился в другой вкладке. Ниже загружена актуальная редакция.")
 		return
 	}
 	if err != nil {
@@ -135,4 +130,21 @@ func areaHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.Redirect(w, r, redirect, http.StatusSeeOther)
+}
+
+func (app *application) saveArea(ctx context.Context, draft AreaDraft, publish bool) error {
+	const update = `
+		UPDATE area_drafts
+		SET shift_x = $1, shift_y = $2, angle = $3, version = version + 1
+		WHERE id = 1 AND version = $4
+	`
+	query := update + " RETURNING version"
+	if publish {
+		query = `WITH draft AS (` + update + ` RETURNING shift_x, shift_y, angle)
+			INSERT INTO area_versions (shift_x, shift_y, angle)
+			SELECT shift_x, shift_y, angle FROM draft RETURNING id`
+	}
+
+	var id int64
+	return app.database.QueryRow(ctx, query, draft.ShiftX, draft.ShiftY, draft.Angle, draft.Version).Scan(&id)
 }

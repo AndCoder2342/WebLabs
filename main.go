@@ -54,9 +54,12 @@ type PageData struct {
 //go:embed archive/dots.sql
 var resultsMigration string
 
-var database *pgxpool.Pool
-var templates *template.Template
-var webDev = os.Getenv("WEB_DEV") == "1"
+type application struct {
+	database  *pgxpool.Pool
+	templates *template.Template
+	webDev    bool
+	history   historySubscribers
+}
 
 const sessionCookieName = "session_id"
 const templateFiles = "web/templates/*.html"
@@ -65,6 +68,7 @@ const maxBatchPoints = 500
 var usernamePattern = regexp.MustCompile(`^[a-zA-Z0-9_]{3,32}$`)
 var requestKeyPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 var errRequestKeyConflict = errors.New("ключ Idempotency-Key уже использован для другого запроса")
+var allowedRadii = []float64{1, 1.5, 2, 2.5, 3}
 
 func (r *Result) calculateHit() {
 	angle := r.Area.Angle * math.Pi / 180
@@ -86,15 +90,15 @@ func (r Result) validate() error {
 		return errors.New("недопустимое значение X")
 	} else if !slices.Contains([]float64{-2, -1.5, -1, -0.5, 0, 0.5, 1, 1.5, 2}, r.Y) {
 		return errors.New("недопустимое значение Y")
-	} else if !slices.Contains([]float64{1, 1.5, 2, 2.5, 3}, r.R) {
+	} else if !slices.Contains(allowedRadii, r.R) {
 		return errors.New("недопустимое значение R")
 	}
 	return nil
 }
 
-func renderTemplate(w http.ResponseWriter, name string, data any) {
-	pageTemplates := templates
-	if webDev {
+func (app *application) renderTemplate(w http.ResponseWriter, name string, data any) {
+	pageTemplates := app.templates
+	if app.webDev {
 		w.Header().Set("Cache-Control", "no-store")
 		var err error
 		pageTemplates, err = template.ParseGlob(templateFiles)
@@ -111,7 +115,7 @@ func renderTemplate(w http.ResponseWriter, name string, data any) {
 	}
 }
 
-func createSession(w http.ResponseWriter, userID int64) error {
+func (app *application) createSession(w http.ResponseWriter, userID int64) error {
 	tokenBytes := make([]byte, 32)
 	if _, err := rand.Read(tokenBytes); err != nil {
 		return err
@@ -120,7 +124,7 @@ func createSession(w http.ResponseWriter, userID int64) error {
 	token := base64.RawURLEncoding.EncodeToString(tokenBytes)
 	expires := time.Now().Add(24 * time.Hour)
 
-	_, err := database.Exec(context.Background(), `
+	_, err := app.database.Exec(context.Background(), `
 		INSERT INTO sessions (token, user_id, expires_at)
 		VALUES ($1, $2, $3)
 	`, token, userID, expires.UnixMilli())
@@ -140,14 +144,14 @@ func createSession(w http.ResponseWriter, userID int64) error {
 	return nil
 }
 
-func currentUser(r *http.Request) (User, error) {
+func (app *application) currentUser(r *http.Request) (User, error) {
 	cookie, err := r.Cookie(sessionCookieName)
 	if err != nil {
 		return User{}, err
 	}
 
 	var user User
-	err = database.QueryRow(r.Context(), `
+	err = app.database.QueryRow(r.Context(), `
 		SELECT users.id, users.username, users.is_admin
 		FROM sessions
 		JOIN users ON users.id = sessions.user_id
@@ -160,8 +164,8 @@ func currentUser(r *http.Request) (User, error) {
 	return user, err
 }
 
-func requireUser(w http.ResponseWriter, r *http.Request) (User, bool) {
-	user, err := currentUser(r)
+func (app *application) requireUser(w http.ResponseWriter, r *http.Request) (User, bool) {
+	user, err := app.currentUser(r)
 	if err == nil {
 		return user, true
 	}
@@ -185,13 +189,13 @@ func requireUser(w http.ResponseWriter, r *http.Request) (User, bool) {
 	return User{}, false
 }
 
-func loginHandler(w http.ResponseWriter, r *http.Request) {
+func (app *application) loginHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
-		if _, err := currentUser(r); err == nil {
+		if _, err := app.currentUser(r); err == nil {
 			http.Redirect(w, r, "/", http.StatusSeeOther)
 			return
 		}
-		renderTemplate(w, "login.html", PageData{})
+		app.renderTemplate(w, "login.html", PageData{})
 		return
 	}
 
@@ -202,7 +206,7 @@ func loginHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := r.ParseForm(); err != nil {
-		renderTemplate(w, "login.html", PageData{Error: "Не удалось прочитать форму"})
+		app.renderTemplate(w, "login.html", PageData{Error: "Не удалось прочитать форму"})
 		return
 	}
 
@@ -211,13 +215,13 @@ func loginHandler(w http.ResponseWriter, r *http.Request) {
 
 	var user User
 	var passwordHash string
-	err := database.QueryRow(r.Context(), `
+	err := app.database.QueryRow(r.Context(), `
 		SELECT id, username, password_hash, is_admin
 		FROM users
 		WHERE username = $1
 	`, username).Scan(&user.ID, &user.Username, &passwordHash, &user.IsAdmin)
 	if errors.Is(err, pgx.ErrNoRows) {
-		renderTemplate(w, "login.html", PageData{Error: "Неверный логин или пароль"})
+		app.renderTemplate(w, "login.html", PageData{Error: "Неверный логин или пароль"})
 		return
 	}
 	if err != nil {
@@ -226,11 +230,11 @@ func loginHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if bcrypt.CompareHashAndPassword([]byte(passwordHash), []byte(password)) != nil {
-		renderTemplate(w, "login.html", PageData{Error: "Неверный логин или пароль"})
+		app.renderTemplate(w, "login.html", PageData{Error: "Неверный логин или пароль"})
 		return
 	}
 
-	if err := createSession(w, user.ID); err != nil {
+	if err := app.createSession(w, user.ID); err != nil {
 		log.Println("ошибка создания сессии:", err)
 		http.Error(w, "не удалось создать сессию", http.StatusInternalServerError)
 		return
@@ -238,13 +242,13 @@ func loginHandler(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
-func registerHandler(w http.ResponseWriter, r *http.Request) {
+func (app *application) registerHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
-		if _, err := currentUser(r); err == nil {
+		if _, err := app.currentUser(r); err == nil {
 			http.Redirect(w, r, "/", http.StatusSeeOther)
 			return
 		}
-		renderTemplate(w, "register.html", PageData{})
+		app.renderTemplate(w, "register.html", PageData{})
 		return
 	}
 
@@ -255,7 +259,7 @@ func registerHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := r.ParseForm(); err != nil {
-		renderTemplate(w, "register.html", PageData{Error: "Не удалось прочитать форму"})
+		app.renderTemplate(w, "register.html", PageData{Error: "Не удалось прочитать форму"})
 		return
 	}
 
@@ -264,15 +268,15 @@ func registerHandler(w http.ResponseWriter, r *http.Request) {
 	passwordRepeat := r.PostFormValue("password_repeat")
 
 	if !usernamePattern.MatchString(username) {
-		renderTemplate(w, "register.html", PageData{Error: "Логин должен содержать от 3 до 32 латинских букв, цифр или _"})
+		app.renderTemplate(w, "register.html", PageData{Error: "Логин должен содержать от 3 до 32 латинских букв, цифр или _"})
 		return
 	}
 	if len(password) < 6 || len(password) > 72 {
-		renderTemplate(w, "register.html", PageData{Error: "Пароль должен содержать от 6 до 72 символов"})
+		app.renderTemplate(w, "register.html", PageData{Error: "Пароль должен содержать от 6 до 72 символов"})
 		return
 	}
 	if password != passwordRepeat {
-		renderTemplate(w, "register.html", PageData{Error: "Пароли не совпадают"})
+		app.renderTemplate(w, "register.html", PageData{Error: "Пароли не совпадают"})
 		return
 	}
 
@@ -283,7 +287,7 @@ func registerHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var userID int64
-	err = database.QueryRow(r.Context(), `
+	err = app.database.QueryRow(r.Context(), `
 		INSERT INTO users (username, password_hash)
 		VALUES ($1, $2)
 		RETURNING id
@@ -291,7 +295,7 @@ func registerHandler(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		var pgError *pgconn.PgError
 		if errors.As(err, &pgError) && pgError.Code == "23505" {
-			renderTemplate(w, "register.html", PageData{Error: "Пользователь с таким логином уже существует"})
+			app.renderTemplate(w, "register.html", PageData{Error: "Пользователь с таким логином уже существует"})
 			return
 		}
 		log.Println("ошибка регистрации:", err)
@@ -299,7 +303,7 @@ func registerHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := createSession(w, userID); err != nil {
+	if err := app.createSession(w, userID); err != nil {
 		log.Println("ошибка создания сессии:", err)
 		http.Error(w, "не удалось создать сессию", http.StatusInternalServerError)
 		return
@@ -307,7 +311,7 @@ func registerHandler(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
-func logoutHandler(w http.ResponseWriter, r *http.Request) {
+func (app *application) logoutHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -315,7 +319,7 @@ func logoutHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if cookie, err := r.Cookie(sessionCookieName); err == nil {
-		if _, err := database.Exec(r.Context(), `DELETE FROM sessions WHERE token = $1`, cookie.Value); err != nil {
+		if _, err := app.database.Exec(r.Context(), `DELETE FROM sessions WHERE token = $1`, cookie.Value); err != nil {
 			log.Println("ошибка удаления сессии:", err)
 		}
 	}
@@ -332,7 +336,7 @@ func logoutHandler(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
 }
 
-func ensureAdmin(ctx context.Context) error {
+func (app *application) ensureAdmin(ctx context.Context) error {
 	username := strings.TrimSpace(os.Getenv("ADMIN_USERNAME"))
 	password := os.Getenv("ADMIN_PASSWORD")
 	if username == "" || password == "" {
@@ -344,7 +348,7 @@ func ensureAdmin(ctx context.Context) error {
 		return err
 	}
 
-	_, err = database.Exec(ctx, `
+	_, err = app.database.Exec(ctx, `
 		INSERT INTO users (username, password_hash, is_admin)
 		VALUES ($1, $2, TRUE)
 		ON CONFLICT (username) DO UPDATE
@@ -438,7 +442,7 @@ func decodePoints(body io.Reader, batch bool) ([]Result, error) {
 	return results, nil
 }
 
-func checkAndSaveResults(ctx context.Context, userID int64, results []Result, batch bool, requestKey string, start time.Time) ([]byte, error) {
+func (app *application) checkAndSaveResults(ctx context.Context, userID int64, results []Result, batch bool, requestKey string, start time.Time) ([]byte, error) {
 	var requestHash [sha256.Size]byte
 	if requestKey != "" {
 		points := make([][3]float64, len(results))
@@ -456,7 +460,7 @@ func checkAndSaveResults(ctx context.Context, userID int64, results []Result, ba
 		requestHash = sha256.Sum256(payload)
 	}
 
-	tx, err := database.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	tx, err := app.database.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return nil, err
 	}
@@ -527,12 +531,13 @@ func checkAndSaveResults(ctx context.Context, userID int64, results []Result, ba
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
+	app.history.notify(userID)
 	return resultJSON, nil
 }
 
-func checkHandler(w http.ResponseWriter, r *http.Request) {
+func (app *application) checkHandler(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	user, ok := requireUser(w, r)
+	user, ok := app.requireUser(w, r)
 	if !ok {
 		return
 	}
@@ -573,7 +578,7 @@ func checkHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resultJSON, err := checkAndSaveResults(r.Context(), user.ID, results, batch, requestKey, start)
+	resultJSON, err := app.checkAndSaveResults(r.Context(), user.ID, results, batch, requestKey, start)
 	if errors.Is(err, errRequestKeyConflict) {
 		writeAPIError(w, err.Error(), http.StatusConflict)
 		return
@@ -590,184 +595,13 @@ func checkHandler(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func resultsHandler(w http.ResponseWriter, r *http.Request) {
-	user, ok := requireUser(w, r)
-	if !ok {
-		return
-	}
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", http.MethodGet)
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	query := r.URL.Query()
-	paginated := query.Has("page") || query.Has("limit")
-	page := int64(1)
-	var limit int64
-	if paginated {
-		var err error
-		limit, err = strconv.ParseInt(query.Get("limit"), 10, 32)
-		if err != nil || limit < 1 {
-			writeAPIError(w, "передайте положительный целый размер страницы в limit", http.StatusBadRequest)
-			return
-		}
-	}
-	if query.Has("page") {
-		var err error
-		page, err = strconv.ParseInt(query.Get("page"), 10, 32)
-		if err != nil || page < 1 {
-			writeAPIError(w, "номер страницы должен быть положительным целым числом", http.StatusBadRequest)
-			return
-		}
-	}
-
-	column := "results.id"
-	switch query.Get("sort") {
-	case "":
-		if paginated {
-			column = "results.timestamp"
-		}
-	case "date":
-		column = "results.timestamp"
-	case "x":
-		column = "results.x"
-	case "y":
-		column = "results.y"
-	case "r":
-		column = "results.r"
-	default:
-		writeAPIError(w, "неизвестное поле сортировки", http.StatusBadRequest)
-		return
-	}
-	direction := "ASC"
-	switch query.Get("order") {
-	case "":
-		if paginated {
-			direction = "DESC"
-		}
-	case "asc":
-	case "desc":
-		direction = "DESC"
-	default:
-		writeAPIError(w, "неизвестное направление сортировки", http.StatusBadRequest)
-		return
-	}
-
-	filters := make(map[string]*int64)
-	for _, name := range []string{"area", "from", "to"} {
-		if !query.Has(name) {
-			continue
-		}
-		value, err := strconv.ParseInt(query.Get(name), 10, 64)
-		if err != nil || value < 0 || (name == "area" && value == 0) {
-			writeAPIError(w, "некорректное значение фильтра "+name, http.StatusBadRequest)
-			return
-		}
-		filters[name] = &value
-	}
-	from, to := filters["from"], filters["to"]
-	if from != nil && to != nil && *from > *to {
-		writeAPIError(w, "начало периода должно быть раньше окончания", http.StatusBadRequest)
-		return
-	}
-	var hit *bool
-	switch query.Get("hit") {
-	case "true", "false":
-		value := query.Get("hit") == "true"
-		hit = &value
-	case "":
-	default:
-		writeAPIError(w, "некорректное значение фильтра hit", http.StatusBadRequest)
-		return
-	}
-
-	statement := `
-		SELECT x, y, r, hit, timestamp, execution_time_ms,
-		       area_versions.id, shift_x, shift_y, angle
-		FROM results
-		JOIN area_versions ON area_versions.id = results.area_version_id
-		WHERE results.user_id = $1
-		  AND ($2::bigint IS NULL OR results.area_version_id = $2)
-		  AND ($3::boolean IS NULL OR results.hit = $3)
-		  AND ($4::bigint IS NULL OR results.timestamp >= $4)
-		  AND ($5::bigint IS NULL OR results.timestamp <= $5)
-		ORDER BY ` + column + " " + direction + ", results.id " + direction
-	args := []any{user.ID, filters["area"], hit, from, to}
-	if paginated {
-		statement += " LIMIT $6 OFFSET $7"
-		args = append(args, limit+1, (page-1)*limit)
-	}
-
-	rows, err := database.Query(r.Context(), statement, args...)
-	if err != nil {
-		log.Println("ошибка чтения истории:", err)
-		http.Error(w, "не удалось загрузить историю", http.StatusInternalServerError)
-		return
-	}
-	defer rows.Close()
-
-	results := make([]Result, 0)
-	for rows.Next() {
-		var result Result
-		if err := rows.Scan(
-			&result.X,
-			&result.Y,
-			&result.R,
-			&result.Hit,
-			&result.Timestamp,
-			&result.ExecutionTimeMS,
-			&result.Area.ID,
-			&result.Area.ShiftX,
-			&result.Area.ShiftY,
-			&result.Area.Angle,
-		); err != nil {
-			log.Println("ошибка чтения результата:", err)
-			http.Error(w, "не удалось загрузить историю", http.StatusInternalServerError)
-			return
-		}
-		results = append(results, result)
-	}
-	if err := rows.Err(); err != nil {
-		log.Println("ошибка чтения истории:", err)
-		http.Error(w, "не удалось загрузить историю", http.StatusInternalServerError)
-		return
-	}
-
-	var response any = results
-	if paginated {
-		hasNext := int64(len(results)) > limit
-		if hasNext {
-			results = results[:limit]
-		}
-		response = struct {
-			Results []Result `json:"results"`
-			Page    int64    `json:"page"`
-			HasNext bool     `json:"has_next"`
-		}{results, page, hasNext}
-	}
-
-	resultsJSON, err := json.Marshal(response)
-	if err != nil {
-		http.Error(w, "не удалось сформировать историю", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	if _, err := w.Write(resultsJSON); err != nil {
-		log.Println("ошибка отправки ответа:", err)
-		return
-	}
-}
-
 func main() {
 	databaseURL := os.Getenv("DATABASE_URL")
 	if databaseURL == "" {
 		databaseURL = "postgres://weblab:weblab@localhost:5432/weblab?sslmode=disable"
 	}
 
-	var err error
-	database, err = pgxpool.New(context.Background(), databaseURL)
+	database, err := pgxpool.New(context.Background(), databaseURL)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -779,56 +613,73 @@ func main() {
 	if _, err := database.Exec(context.Background(), resultsMigration); err != nil {
 		log.Fatal(err)
 	}
-	if err := ensureAdmin(context.Background()); err != nil {
-		log.Fatal(err)
-	}
-
-	templates, err = template.ParseGlob(templateFiles)
+	templates, err := template.ParseGlob(templateFiles)
 	if err != nil {
 		log.Fatal(err)
 	}
 
+	app := &application{
+		database:  database,
+		templates: templates,
+		webDev:    os.Getenv("WEB_DEV") == "1",
+	}
+	if err := app.ensureAdmin(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+
+	mux := app.routes()
+	port := os.Getenv("HTTP_PORT")
+	if port == "" {
+		port = "8080"
+	}
+	server := &http.Server{
+		Addr:              ":" + port,
+		Handler:           http.NewCrossOriginProtection().Handler(mux),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	log.Println("HTTP-сервер слушает", server.Addr)
+	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal(err)
+	}
+}
+
+func (app *application) routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
-		user, ok := requireUser(w, r)
+		user, ok := app.requireUser(w, r)
 		if !ok {
 			return
 		}
-		area, err := currentArea(r.Context(), database)
+		area, err := currentArea(r.Context(), app.database)
 		if err != nil {
 			log.Println("ошибка чтения версии области:", err)
 			http.Error(w, "не удалось загрузить область", http.StatusInternalServerError)
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
-		renderTemplate(w, "index.html", PageData{User: user, Area: area})
+		app.renderTemplate(w, "index.html", PageData{User: user, Area: area})
 	})
-	mux.HandleFunc("GET /admin/area", areaHandler)
-	mux.HandleFunc("POST /admin/area", areaHandler)
-	mux.HandleFunc("/login", loginHandler)
-	mux.HandleFunc("/register", registerHandler)
-	mux.HandleFunc("/logout", logoutHandler)
+	mux.HandleFunc("GET /admin/area", app.areaHandler)
+	mux.HandleFunc("POST /admin/area", app.areaHandler)
+	mux.HandleFunc("/login", app.loginHandler)
+	mux.HandleFunc("/register", app.registerHandler)
+	mux.HandleFunc("/logout", app.logoutHandler)
 	staticFiles := http.StripPrefix("/static/", http.FileServer(http.Dir("web/static")))
 	mux.HandleFunc("GET /static/", func(w http.ResponseWriter, r *http.Request) {
-		if webDev {
+		if app.webDev {
 			w.Header().Set("Cache-Control", "no-store")
 		}
 		staticFiles.ServeHTTP(w, r)
 	})
-	mux.HandleFunc("/api/check", checkHandler)
-	mux.HandleFunc("/api/check/batch", checkHandler)
-	mux.HandleFunc("/api/results", resultsHandler)
-
-	server := &http.Server{
-		Addr:              ":8080",
-		Handler:           http.NewCrossOriginProtection().Handler(mux),
-		ReadHeaderTimeout: 5 * time.Second,
-	}
-
-	log.Println("HTTP-сервер слушает :8080")
-	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatal(err)
-	}
+	api := http.NewServeMux()
+	api.HandleFunc("/api/check", app.checkHandler)
+	api.HandleFunc("/api/check/batch", app.checkHandler)
+	api.HandleFunc("/api/results", app.resultsHandler)
+	api.HandleFunc("/api/results.csv", app.exportResultsHandler)
+	api.HandleFunc("GET /api/history/ws", app.historySocketHandler)
+	mux.Handle("/api/", api)
+	return mux
 }
 
 //docker compose up --build -d
+
