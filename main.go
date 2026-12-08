@@ -61,7 +61,7 @@ type application struct {
 	history   historySubscribers
 }
 
-const sessionCookieName = "session_id"
+const sessionCookieName = "weblab_session_id"
 const templateFiles = "web/templates/*.html"
 const maxBatchPoints = 500
 
@@ -187,6 +187,18 @@ func (app *application) requireUser(w http.ResponseWriter, r *http.Request) (Use
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
 	}
 	return User{}, false
+}
+func (app *application) usersHandler(w http.ResponseWriter, r *http.Request) {
+	user, ok := app.requireUser(w, r)
+	if !ok {
+		return
+	}
+	if !user.IsAdmin {
+		http.Error(w, "требуются права администратора", http.StatusForbidden)
+		return
+	}
+    app.renderTemplate(w, "users.html", PageData{User: user})
+
 }
 
 func (app *application) loginHandler(w http.ResponseWriter, r *http.Request) {
@@ -562,7 +574,7 @@ func (app *application) checkHandler(w http.ResponseWriter, r *http.Request) {
 	keys := r.Header.Values("Idempotency-Key")
 	if batch || len(keys) != 0 {
 		if len(keys) != 1 || !requestKeyPattern.MatchString(keys[0]) {
-			writeAPIError(w, "передайте один Idempotency-Key длиной от 1 до 128 символов (буквы A–Z, a–z, цифры или ._:-)", http.StatusBadRequest)
+			writeAPIError(w, "Нужен один корректный Idempotency-Key", http.StatusBadRequest)
 			return
 		}
 		requestKey = keys[0]
@@ -662,6 +674,7 @@ func (app *application) routes() *http.ServeMux {
 	mux.HandleFunc("GET /admin/area", app.areaHandler)
 	mux.HandleFunc("POST /admin/area", app.areaHandler)
 	mux.HandleFunc("/login", app.loginHandler)
+	mux.HandleFunc("GET /admin/users", app.usersHandler)
 	mux.HandleFunc("/register", app.registerHandler)
 	mux.HandleFunc("/logout", app.logoutHandler)
 	staticFiles := http.StripPrefix("/static/", http.FileServer(http.Dir("web/static")))
@@ -676,10 +689,12 @@ func (app *application) routes() *http.ServeMux {
 	api.HandleFunc("/api/check/batch", app.checkHandler)
 	api.HandleFunc("/api/results", app.resultsHandler)
 	api.HandleFunc("/api/results.csv", app.exportResultsHandler)
+	api.HandleFunc("/api/results.json", app.resultsHandler)
 	api.HandleFunc("GET /api/history/ws", app.historySocketHandler)
 	mux.Handle("/api/", api)
 	return mux
 }
 
 //docker compose up --build -d
+
 

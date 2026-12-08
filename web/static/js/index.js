@@ -187,6 +187,9 @@ const y_input = new YSelect(
 );
 const form_error = document.getElementById('form_error');
 const check_result = document.getElementById('check_result');
+const batch_form = document.getElementById('batch_form');
+const batch_file = document.getElementById('batch_file');
+const batch_status = document.getElementById('batch_status');
 const results_body = document.getElementById('results_body');
 const table_container = results_body.closest('.table-container');
 const r_inputs = document.querySelectorAll('input[name="r"]');
@@ -861,7 +864,68 @@ async function send_point_to_server(values) {
     await load_server_results(true);
 }
 
+let batch_import = null;
+
+async function button_send_batch(event) {
+    event.preventDefault();
+
+    const file = batch_file.files[0];
+    const submit_button = batch_form.querySelector('button[type="submit"]');
+    if (!file || submit_button.disabled) {
+        return;
+    }
+    const current_import = batch_import ??= {
+        key: crypto.getRandomValues(new Uint32Array(4)).join('-'),
+        completed: false
+    };
+    submit_button.disabled = true;
+    batch_file.disabled = true;
+    batch_status.hidden = false;
+    batch_status.textContent = 'Проверяем точки…';
+
+    try {
+        let points;
+        try {
+            points = JSON.parse(await file.text());
+        } catch {
+            throw new Error('Не удалось прочитать JSON-файл');
+        }
+        if (!Array.isArray(points)) {
+            throw new Error('В файле должен быть JSON-массив точек');
+        }
+
+        const response = await fetch(batch_form.action, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'Idempotency-Key': current_import.key
+            },
+            body: JSON.stringify(points.map(point => ({x: point?.x, y: point?.y, r: point?.r})))
+        });
+        if (!response.ok) {
+            throw new Error(await read_server_error(response));
+        }
+
+        const results = await response.json();
+        batch_status.textContent = current_import.completed
+            ? 'Этот пакет уже обработан. Проверено точек: ' + results.length
+            : 'Проверено точек: ' + results.length;
+        current_import.completed = true;
+        await load_server_results(true);
+    } catch (error) {
+        batch_status.textContent = error.message;
+    } finally {
+        batch_file.disabled = false;
+        submit_button.disabled = false;
+    }
+}
+
 form.addEventListener('submit', button_send_form);
+batch_form.addEventListener('submit', button_send_batch);
+batch_file.addEventListener('change', () => {
+    batch_import = null;
+    batch_status.hidden = true;
+});
 
 form.addEventListener('change', save_form_state);
 x_input.addEventListener('input', save_form_state);
@@ -908,3 +972,15 @@ window.addEventListener('pagehide', () => {
 });
 
 // docker compose up --build -d
+
+
+
+
+// fetch('/api/check/batch', {
+//     method: 'POST',
+//     headers: {
+//         'Content-Type': 'application/json',
+//         'Idempotency-Key': 'limit-test-' + Date.now()
+//     },
+//     body: JSON.stringify(Array(501).fill({ x: 1, y: 0.5, r: 2 }))
+// }).then(async response => console.log(response.status, await response.json()));

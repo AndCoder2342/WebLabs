@@ -5,7 +5,7 @@
 
     <title>Лабораторная 3</title>
     <link rel="stylesheet" href="/static/css/style.css?v=777-history-dates">
-    <script src="/static/js/index.js?v=777-check-result" defer></script>
+    <script src="/static/js/index.js?v=777-json-retry" defer></script>
 </head>
 <body>
   <header>
@@ -15,6 +15,7 @@
           {{if .User.IsAdmin}}
           <span class="admin-badge">Администратор</span>
           <a href="/admin/area">Редактор области</a>
+<!--          <a href="/admin/users">Список Пользователей</a>-->
           {{end}}
           <form action="/logout" method="post">
               <button type="submit">Выйти</button>
@@ -88,9 +89,17 @@
 
 
               </form>
+              <form id="batch_form" class="history-tools" action="/api/check/batch" method="post">
+                  <label for="batch_file">JSON-файл</label>
+                  <input id="batch_file" type="file" accept=".json,application/json" required>
+                  <button type="submit">Импортировать точки</button>
+              </form>
+              <p id="batch_status" role="status" hidden></p>
+
               <section class="results">
                   <div class="history-tools">
                       <a href="/api/results.csv">Скачать CSV</a>
+                      <a href="/api/results.json">Скачать JSON</a>
                       <label>С <input id="history_from" type="datetime-local"></label>
                       <label>По <input id="history_to" type="datetime-local"></label>
                   </div>

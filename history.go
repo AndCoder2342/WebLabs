@@ -46,6 +46,10 @@ func (app *application) resultsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	query := r.URL.Query()
+	download := r.URL.Path == "/api/results.json"
+	if download {
+		query = nil
+	}
 	paginated := query.Has("page") || query.Has("limit")
 	page := int64(1)
 	var limit int64
@@ -217,6 +221,9 @@ func (app *application) resultsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if download {
+		w.Header().Set("Content-Disposition", `attachment; filename="results.json"`)
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	if _, err := w.Write(resultsJSON); err != nil {
