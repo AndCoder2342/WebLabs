@@ -346,7 +346,10 @@ function connect_history() {
     const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const socket = new WebSocket(protocol + '//' + location.host + '/api/history/ws');
     history_socket = socket;
-    socket.addEventListener('open', () => load_server_results(true));
+    socket.addEventListener('open', () => {
+        clearTimeout(initial_history_timer);
+        load_server_results(true);
+    });
     socket.addEventListener('message', event => {
         if (event.data === 'history_changed') load_server_results(true);
     });
@@ -840,6 +843,12 @@ async function button_send_form(event) {
     }
 }
 
+async function refresh_history_without_socket() {
+    if (history_socket?.readyState !== WebSocket.OPEN) {
+        await load_server_results(true);
+    }
+}
+
 async function send_point_to_server(values) {
     const response = await fetch('/api/check', {
         method: 'POST',
@@ -861,7 +870,7 @@ async function send_point_to_server(values) {
     }
     selected_result = null;
     redraw_canvas();
-    await load_server_results(true);
+    await refresh_history_without_socket();
 }
 
 let batch_import = null;
@@ -911,7 +920,7 @@ async function button_send_batch(event) {
             ? 'Этот пакет уже обработан. Проверено точек: ' + results.length
             : 'Проверено точек: ' + results.length;
         current_import.completed = true;
-        await load_server_results(true);
+        await refresh_history_without_socket();
     } catch (error) {
         batch_status.textContent = error.message;
     } finally {
@@ -958,13 +967,14 @@ canvas.addEventListener('mouseleave', () => {
     redraw_canvas();
 });
 
-load_server_results(true);
+const initial_history_timer = setTimeout(() => load_server_results(true), 500);
 connect_history();
 
 window.addEventListener('pageshow', event => {
     if (event.persisted) connect_history();
 });
 window.addEventListener('pagehide', () => {
+    clearTimeout(initial_history_timer);
     clearTimeout(reconnect_timer);
     const socket = history_socket;
     history_socket = null;

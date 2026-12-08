@@ -170,6 +170,10 @@ func (app *application) requireUser(w http.ResponseWriter, r *http.Request) (Use
 		return user, true
 	}
 
+	if errors.Is(err, context.Canceled) {
+		return User{}, false
+	}
+
 	apiRequest := strings.HasPrefix(r.URL.Path, "/api/")
 	if !errors.Is(err, http.ErrNoCookie) && !errors.Is(err, pgx.ErrNoRows) {
 		log.Println("ошибка проверки сессии:", err)

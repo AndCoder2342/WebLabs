@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/csv"
 	"encoding/json"
 	"log"
@@ -8,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"time"
+
 	"github.com/jackc/pgx/v5"
 )
 
@@ -154,6 +156,9 @@ func (app *application) resultsHandler(w http.ResponseWriter, r *http.Request) {
 
 	rows, err := app.database.Query(r.Context(), statement, args...)
 	if err != nil {
+		if r.Context().Err() == context.Canceled {
+			return
+		}
 		log.Println("ошибка чтения истории:", err)
 		http.Error(w, "не удалось загрузить историю", http.StatusInternalServerError)
 		return
@@ -164,6 +169,9 @@ func (app *application) resultsHandler(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		result, err := scanResult(rows)
 		if err != nil {
+			if r.Context().Err() == context.Canceled {
+				return
+			}
 			log.Println("ошибка чтения результата:", err)
 			http.Error(w, "не удалось загрузить историю", http.StatusInternalServerError)
 			return
@@ -171,6 +179,9 @@ func (app *application) resultsHandler(w http.ResponseWriter, r *http.Request) {
 		results = append(results, result)
 	}
 	if err := rows.Err(); err != nil {
+		if r.Context().Err() == context.Canceled {
+			return
+		}
 		log.Println("ошибка чтения истории:", err)
 		http.Error(w, "не удалось загрузить историю", http.StatusInternalServerError)
 		return
@@ -200,12 +211,18 @@ func (app *application) resultsHandler(w http.ResponseWriter, r *http.Request) {
 				data.Versions, err = pgx.CollectRows(versionRows, pgx.RowTo[int64])
 			}
 			if err != nil {
+				if r.Context().Err() == context.Canceled {
+					return
+				}
 				log.Println("ошибка чтения списка версий:", err)
 				writeAPIError(w, "не удалось загрузить список версий", http.StatusInternalServerError)
 				return
 			}
 			area, err := currentArea(r.Context(), app.database)
 			if err != nil {
+				if r.Context().Err() == context.Canceled {
+					return
+				}
 				log.Println("ошибка чтения версии области:", err)
 				writeAPIError(w, "не удалось загрузить область", http.StatusInternalServerError)
 				return
@@ -227,6 +244,9 @@ func (app *application) resultsHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	if _, err := w.Write(resultsJSON); err != nil {
+		if r.Context().Err() == context.Canceled {
+			return
+		}
 		log.Println("ошибка отправки ответа:", err)
 		return
 	}
