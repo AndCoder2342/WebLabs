@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"log"
 	"net/http"
 	"sync"
 	"time"
+
 	"github.com/coder/websocket"
 )
 
@@ -57,6 +59,7 @@ func (app *application) historySocketHandler(w http.ResponseWriter, r *http.Requ
 	if err != nil {
 		return
 	}
+	log.Println("WebSocket connected: /api/history/ws")
 	defer conn.CloseNow()
 	ctx := conn.CloseRead(r.Context())
 	ticker := time.NewTicker(30 * time.Second)
@@ -87,6 +90,9 @@ func (app *application) historySocketHandler(w http.ResponseWriter, r *http.Requ
 		cancel()
 		if err != nil {
 			return
+		}
+		if update {
+			log.Println("WebSocket sent: history_changed")
 		}
 	}
 }

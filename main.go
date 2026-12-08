@@ -698,3 +698,4 @@ func (app *application) routes() *http.ServeMux {
 //docker compose up --build -d
 
 
+//мне необходимо сделать все запросы идемпотичными
